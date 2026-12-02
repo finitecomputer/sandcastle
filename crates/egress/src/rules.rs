@@ -215,6 +215,16 @@ pub struct FrontDoor {
     pub ports: BTreeMap<u16, SocketAddr>,
 }
 
+/// As the engine's start says it: its names, then each port and the
+/// address serving it (`chat.example.net, *.apps.example.net; 443 to
+/// 127.0.0.1:443`), so an operator sees the door the engine took.
+impl std::fmt::Display for FrontDoor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ports: Vec<String> = self.ports.iter().map(|(port, to)| format!("{port} to {to}")).collect();
+        write!(f, "{}; {}", self.hosts.join(", "), ports.join(", "))
+    }
+}
+
 /// A front door, parsed and checked; none by default.
 #[derive(Clone, Debug, Default)]
 pub struct Door {
@@ -834,6 +844,14 @@ mod tests {
         assert_eq!(denied.front_door("box.example.org", 80), Some(Err("denied")));
         // no door: nothing
         assert_eq!(Policy { internet: true, ..Policy::default() }.compile(&[]).unwrap().front_door("box.example.org", 443), None);
+    }
+
+    // Goal: the engine's start names its front door as the operator wrote
+    // it: every name, then each port and its address.
+    #[test]
+    fn a_front_door_is_said_as_written() {
+        let d = door(&["chat.example.net", "*.apps.example.net"], &[(443, "127.0.0.1:443"), (80, "127.0.0.1:8080")]);
+        assert_eq!(d.to_string(), "chat.example.net, *.apps.example.net; 80 to 127.0.0.1:8080, 443 to 127.0.0.1:443");
     }
 
     // Goal: a front door is checked whole: names, never addresses or `*`;

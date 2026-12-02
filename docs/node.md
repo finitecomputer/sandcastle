@@ -149,7 +149,10 @@ operator named it. Nothing else changes:
 A door has 1 to 16 names (hosts or `*.` globs, never an address or
 `*`) and 1 to 8 ports, each with an address that can be dialed; an
 engine whose config breaks these does not start. The engine reads it at
-start, and VMs it adopts then get the new door.
+start, and VMs it adopts then get the new door. Its start says the door
+it took (`sandcastle-engine: front door: box.example.org,
+*.box.example.org; 443 to 127.0.0.1:443`, or `no front door`); an engine
+built before the setting existed ignores it and says neither.
 
 The front door sees the engine's address (here loopback) as the
 request's source. Whatever the front door trusts that address with, a
