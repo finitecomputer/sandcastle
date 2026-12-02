@@ -117,6 +117,13 @@ reaches the platform only through an intercept on that port; one on 80
 alone left it to the name's real host. A platform sets it only on a
 node: Cloudflare's containers take an HTTP host on 80 alone.
 
+**What the egress refuses, whatever the rules say** (`rules.rs`): the
+node's own addresses; a private address, unless a range allows it; and
+port 7844 on the internet (`TUNNEL_PORTS`), cloudflared's edge, as a
+tunnel from a guest would put what it serves on the internet. A guest
+sends no UDP but to the engine's resolver, so QUIC to that port never
+leaves either. An intercept on the port is the platform's and stays.
+
 ### WebSockets through the engine's proxy
 
 The engine's egress proxy carries the guest's half (`crates/egress`,
