@@ -150,9 +150,11 @@ pub fn scenario(layout: &Layout, node: &Node) -> Result<Value, Error> {
     let (ssh, https) = (std::net::SocketAddr::new(node_ip, 22), std::net::SocketAddr::new(node_ip, 443));
     let (node_refused, _) = on.sh(&format!("curl -sS -m 5 http://{ssh}/; echo rc=$?; curl -sS -m 5 http://{https}/; echo rc=$?"))?;
     // cloudflared's edge on its tunnel port (the rules' TUNNEL_PORTS), by
-    // address (`--resolve`: no lookup) and by name: refused before any TLS
-    // handshake, which `time_appconnect` 0 says; `-k`, as only whether the
-    // handshake completed is asked. Port 443 and the rest still go
+    // address (`--resolve`: no lookup) and by name: closed by the proxy
+    // before any TLS handshake, which `time_appconnect` 0 and curl's 35 say
+    // (a firewall past the node that drops the port would time out, 28,
+    // and pass for the proxy's refusal otherwise); `-k`, as only whether
+    // the handshake completed is asked. Port 443 and the rest still go
     // (`spliced_with_real_tls`).
     let edge = "curl -sSk -m 10 -o /dev/null -w ' tls=%{time_appconnect}'";
     let (tunnel, _) = on.sh(&format!("{edge} --resolve h2.cftunnel.com:7844:{TUNNEL_EDGE} https://h2.cftunnel.com:7844/; echo \" rc=$?\"; {edge} https://region1.v2.argotunnel.com:7844/; echo \" rc=$?\""))?;
@@ -186,7 +188,7 @@ pub fn scenario(layout: &Layout, node: &Node) -> Result<Value, Error> {
         "spliced_with_real_tls": spliced.trim() == "200",
         "private_refused": private.matches("rc=").count() == 2 && !private.contains("rc=0"),
         "node_refused": !node_refused.contains("rc=0"),
-        "tunnel_port_refused": tunnel.matches("tls=0.000000").count() == 2 && !tunnel.contains("rc=0"),
+        "tunnel_port_refused": tunnel.matches("tls=0.000000 rc=35").count() == 2,
         "off_public_name_unresolved": lookup_public_rc != Some(0) || lookup_public.contains("NXDOMAIN") || lookup_public.contains("can't find"),
         "off_intercepted_name_resolved": lookup_model.contains("198.18."),
         "off_handler_answered": handled_off.contains(STAND_IN),
