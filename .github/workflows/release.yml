@@ -1,16 +1,17 @@
-# Binary releases (release/build.sh): the engine set with libkrun, and
-# libkrunfw with its corresponding source, for x86_64 and aarch64 Linux,
-# each built natively on its own architecture's runner. A self-hosted box
-# (fragment's docs/self-host; on Apple silicon a Lima VM, Debian 13) then
-# unpacks them instead of building sandcastle, libkrun and a kernel itself.
-# ubuntu-24.04's glibc (2.39) is older than Debian 13's (2.41).
+# Binary releases (release/build.sh): for x86_64 and aarch64 Linux, one
+# tarball each with everything the engine needs (the engine set, libkrun,
+# libkrunfw), built natively on its own architecture's runner, and
+# libkrunfw's complete corresponding source beside them. A self-hosted box
+# (fragment's docs/self-host; on Apple silicon a Lima VM, Debian 13)
+# downloads one tarball and SHA256SUMS instead of building sandcastle,
+# libkrun and a kernel itself. ubuntu-24.04's glibc (2.39) is older than
+# Debian 13's (2.41).
 #
-# A pushed `v*` tag builds and attaches every tarball to a DRAFT release;
-# publishing it is a person's step. Whether a published release carries
-# libkrunfw is that person's call too (README, "What is not done"): its
-# tarballs are separate, so a draft can drop them. A pull request that
-# changes the build runs it in full and keeps the tarballs as artifacts,
-# publishing nothing.
+# A pushed `v*` tag builds both and publishes the release: the two
+# tarballs, the source tarball and SHA256SUMS, in one place, so libkrunfw's
+# source always travels with its binary (GPL-2.0, section 3; Paul,
+# 2026-12-02: "honor the license"). A pull request that changes the build
+# runs it in full and keeps the files as artifacts, publishing nothing.
 name: release
 
 on:
@@ -60,7 +61,7 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  draft:
+  publish:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
@@ -71,20 +72,34 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # each tarball once: the source tarball is the same from both builds
+      # both architectures' tarballs, one source tarball (the same bytes
+      # from either build), each as its .sha256 says; then one SHA256SUMS
       - name: check
         run: |
           cd dist
           v=${GITHUB_REF_NAME#v}
-          for a in x86_64 aarch64; do
-            test -s "sandcastle-$v-linux-$a.tar.gz"
-            test -s "$(ls libkrunfw-*-linux-$a.tar.gz)"
-          done
+          for a in x86_64 aarch64; do test -s "sandcastle-$v-linux-$a.tar.gz"; done
+          test "$(ls libkrunfw-*-source.tar.gz | wc -l)" = 1
           sha256sum -c *.sha256
-      - name: draft release
+          cat *.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+      - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
-            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "sandcastle $GITHUB_REF_NAME" --generate-notes
+          cd dist
+          v=${GITHUB_REF_NAME#v}
+          src=$(ls libkrunfw-*-source.tar.gz)
+          cat > notes.md <<NOTES
+          Download the tarball for your machine and SHA256SUMS, then check it:
+          \`sha256sum -c --ignore-missing SHA256SUMS\`.
+          Each tarball holds everything sandcastle's engine needs: \`bin/\`, and
+          \`lib/\` with libkrun and libkrunfw.
+
+          libkrunfw (LGPL-2.1-only) contains a Linux kernel (GPL-2.0-only). Its
+          complete corresponding source is \`$src\`, in this release; each
+          tarball's SOURCE.md says so too, and its licenses/ holds the texts.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" sandcastle-*.tar.gz "$src" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "sandcastle $GITHUB_REF_NAME" --notes-file notes.md

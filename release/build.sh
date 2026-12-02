@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
 # release/build.sh <out-dir> [version]: this checkout's release for this
-# machine's Linux architecture (x86_64 or aarch64), built natively, as a box
-# installs it under /opt/sandcastle (docs/mac.md, steps 5 and 6). The one
-# place the release's pins live; .github/workflows/release.yml runs it, and
-# so can any Linux machine of the target's architecture.
+# machine's Linux architecture (x86_64 or aarch64), built natively: what a
+# box installs under /opt/sandcastle (docs/mac.md, steps 5 and 6), in one
+# download. The one place the release's pins live;
+# .github/workflows/release.yml runs it, and so can any Linux machine of
+# the target's architecture.
 #
 # Writes into <out-dir>, each with its `.sha256` (as `sha256sum -c` reads it):
-#   sandcastle-<version>-linux-<arch>.tar.gz
+#   sandcastle-<version>-linux-<arch>.tar.gz, everything the engine needs:
 #     bin/  sandcastle-engine, -vm, -node, -krun-spike (glibc), -guest (static musl)
-#     lib/  libkrun.so, at LIBKRUN_REV
-#     licenses/, BUILDINFO, SHA256SUMS
-#   libkrunfw-<LIBKRUNFW_VERSION>-linux-<arch>.tar.gz
-#     lib/libkrunfw.so.5, built from LIBKRUNFW_REV, its kernel seeded and
-#     checked (the Makefile's own download is unchecked); licenses/, BUILDINFO
-#   libkrunfw-<LIBKRUNFW_VERSION>-source.tar.gz
-#     its corresponding source: libkrunfw at LIBKRUNFW_REV and the kernel
-#     tarball it was built from. libkrunfw is LGPL-2.1 around a GPL-2.0
-#     kernel; a binary of it travels with this.
-# libkrunfw is its own tarball: whether a release publishes it is a
-# separate question from sandcastle's (README, "What is not done").
+#     lib/  libkrun.so (LIBKRUN_REV), libkrunfw.so.5 (LIBKRUNFW_REV, its
+#           kernel tarball seeded and checked: the Makefile's own download
+#           is unchecked)
+#     licenses/, SOURCE.md, BUILDINFO, SHA256SUMS
+#   libkrunfw-<LIBKRUNFW_VERSION>-source.tar.gz: libkrunfw's complete
+#     corresponding source: libkrunfw at LIBKRUNFW_REV (its Makefile, the
+#     kernel configs and initrd), the kernel tarball it builds (the
+#     libkrun/linux tag, its patches applied), and this script.
+# libkrunfw is LGPL-2.1-only around a GPL-2.0-only kernel. The two are one
+# work's library and its source: a release that carries the tarball carries
+# the source beside it, from the same place (GPL-2.0, section 3), and
+# SOURCE.md in the tarball says where. Paul, 2026-12-02: "honor the
+# license. after that optimize for simplicity for self-hosters".
 #
 # Needs: git, curl, a C toolchain, Rust RUST_VERSION with the musl target,
 # and libkrunfw's kernel build tools (bc bison flex libelf-dev elfutils
@@ -64,8 +67,9 @@ mkdir -p "$fw/tarballs"
 [ -f "$fw/tarballs/$KERNEL_TARBALL" ] || curl -fsSL -o "$fw/tarballs/$KERNEL_TARBALL" "$KERNEL_URL"
 echo "$KERNEL_SHA256  $fw/tarballs/$KERNEL_TARBALL" | sha256sum -c --quiet
 if [ -z "$(find "$fw/prefix" -name 'libkrunfw.so.5.*' -type f 2>/dev/null)" ]; then
-  make -C "$fw" -j"$(nproc)"
-  make -C "$fw" PREFIX="$fw/prefix" install
+  # from inside its directory: libkrunfw's Makefile hands $(MAKEFLAGS) on
+  # as words, and `make -C` puts `w` there, which the kernel takes as a target
+  (cd "$fw" && make -j"$(nproc)" && make PREFIX="$fw/prefix" install)
 fi
 fwlib=$(find "$fw/prefix" -name 'libkrunfw.so.5.*' -type f | head -1)
 
@@ -81,33 +85,56 @@ pack() { # <dir> <tarball>: SHA256SUMS of its files, then a reproducible tarball
   echo "packed $out/$tarball"
 }
 
-# the engine set
+# everything the engine needs, in one tarball
 s=$work/stage/sandcastle-$version-linux-$arch
+src_name=libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz
 rm -rf "$s"; mkdir -p "$s/bin" "$s/lib" "$s/licenses"
 install -m 0755 "$root"/target/release/{sandcastle-engine,sandcastle-vm,sandcastle-node,sandcastle-krun-spike} "$s/bin/"
 install -m 0755 "$root/target/$musl/release/sandcastle-guest" "$s/bin/"
 install -m 0755 "$work/libkrun/target/release/libkrun.so" "$s/lib/libkrun.so"
-cp "$root/LICENSE" "$s/licenses/sandcastle-LICENSE"
-cp "$work/libkrun/LICENSE" "$s/licenses/libkrun-LICENSE"
+install -m 0755 "$fwlib" "$s/lib/libkrunfw.so.5"
+cp "$root/LICENSE" "$s/licenses/sandcastle-MIT"
+cp "$work/libkrun/LICENSE" "$s/licenses/libkrun-Apache-2.0"
+cp "$fw/LICENSE-LGPL-2.1-only" "$s/licenses/libkrunfw-LGPL-2.1-only"
+cp "$fw/LICENSE-GPL-2.0-only" "$s/licenses/libkrunfw-kernel-GPL-2.0-only"
+cat > "$s/SOURCE.md" <<NOTE
+# Source
+
+- **sandcastle** (MIT, licenses/sandcastle-MIT):
+  https://github.com/finitecomputer/sandcastle at $(git -C "$root" rev-parse HEAD).
+  This tarball was built by its release/build.sh.
+- **libkrun** (Apache-2.0, licenses/libkrun-Apache-2.0), lib/libkrun.so:
+  https://github.com/containers/libkrun at $LIBKRUN_REV.
+- **libkrunfw** (LGPL-2.1-only, licenses/libkrunfw-LGPL-2.1-only), lib/libkrunfw.so.5,
+  which contains a Linux kernel (GPL-2.0-only, licenses/libkrunfw-kernel-GPL-2.0-only).
+  Its complete corresponding source is **$src_name**, published beside this
+  tarball in the same release: libkrunfw $LIBKRUNFW_VERSION at $LIBKRUNFW_REV (its
+  Makefile, kernel configs and initrd), the kernel source it was built from
+  ($KERNEL_TARBALL, sha256 $KERNEL_SHA256, the libkrun/linux tag with its
+  patches applied), and the script that built it. The same source is at
+  https://github.com/libkrun/libkrunfw ($LIBKRUNFW_REV) and
+  $KERNEL_URL.
+NOTE
 { echo "sandcastle $(git -C "$root" rev-parse HEAD) ($version)"
   echo "libkrun $LIBKRUN_REV (features ffi,blk,net)"
-  echo "needs: libkrunfw $LIBKRUNFW_VERSION ($LIBKRUNFW_REV) as lib/libkrunfw.so.5, glibc >= $(glibc_needed "$s"/bin/sandcastle-{engine,vm,node,krun-spike} "$s/lib/libkrun.so" | sed 's/GLIBC_//')"
+  echo "libkrunfw $LIBKRUNFW_VERSION $LIBKRUNFW_REV, kernel $KERNEL_TARBALL (sha256 $KERNEL_SHA256)"
+  echo "needs: glibc >= $(glibc_needed "$s"/bin/sandcastle-{engine,vm,node,krun-spike} "$s/lib/libkrun.so" | sed 's/GLIBC_//')"
   built_on; } > "$s/BUILDINFO"
 pack "$s" "sandcastle-$version-linux-$arch.tar.gz"
 
-# libkrunfw, and its corresponding source
-f=$work/stage/libkrunfw-$LIBKRUNFW_VERSION-linux-$arch
-rm -rf "$f"; mkdir -p "$f/lib" "$f/licenses"
-install -m 0755 "$fwlib" "$f/lib/libkrunfw.so.5"
-cp "$fw/LICENSE-LGPL-2.1-only" "$fw/LICENSE-GPL-2.0-only" "$f/licenses/"
-{ echo "libkrunfw $LIBKRUNFW_VERSION $LIBKRUNFW_REV, kernel $KERNEL_TARBALL (sha256 $KERNEL_SHA256)"
-  echo "source: libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz, beside this"
-  built_on; } > "$f/BUILDINFO"
-pack "$f" "libkrunfw-$LIBKRUNFW_VERSION-linux-$arch.tar.gz"
+# libkrunfw's corresponding source (the same bytes from either architecture)
 src=$work/stage/libkrunfw-$LIBKRUNFW_VERSION-source
 rm -rf "$src"; mkdir -p "$src/tarballs"
 git -C "$fw" archive --format=tar --prefix="libkrunfw-$LIBKRUNFW_VERSION/" "$LIBKRUNFW_REV" | gzip -n > "$src/libkrunfw-$LIBKRUNFW_VERSION-$LIBKRUNFW_REV.tar.gz"
 cp "$fw/tarballs/$KERNEL_TARBALL" "$src/tarballs/"
-printf '%s\n' "libkrunfw $LIBKRUNFW_VERSION ($LIBKRUNFW_REV) and the kernel tarball it builds (sha256 $KERNEL_SHA256)." \
-  "Build: unpack libkrunfw, put the kernel tarball in its tarballs/, then make && make PREFIX=<dir> install." > "$src/README"
-pack "$src" "libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz"
+cp "$root/release/build.sh" "$src/sandcastle-release-build.sh"
+cat > "$src/README" <<NOTE
+libkrunfw $LIBKRUNFW_VERSION ($LIBKRUNFW_REV, LGPL-2.1-only) and the Linux kernel
+it bundles ($KERNEL_TARBALL, sha256 $KERNEL_SHA256, GPL-2.0-only): the complete
+corresponding source of lib/libkrunfw.so.5 in sandcastle's release tarballs.
+
+To build it: unpack libkrunfw, put the kernel tarball in its tarballs/
+directory, then run \`make && make PREFIX=<dir> install\`.
+sandcastle-release-build.sh is the script that did that for the release.
+NOTE
+pack "$src" "$src_name"
