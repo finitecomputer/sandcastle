@@ -91,7 +91,7 @@ jobs:
           # exactly the three assets, each once
           test "$(wc -l < SHA256SUMS)" = 3
           for f in "sandcastle-$v-linux-x86_64.tar.gz" "sandcastle-$v-linux-aarch64.tar.gz" libkrunfw-*-source.tar.gz; do
-            test "$(grep -c "  $f\$" SHA256SUMS)" = 1
+            test "$(awk -v f="$f" '$2 == f' SHA256SUMS | wc -l)" = 1
           done
       - name: publish
         env:

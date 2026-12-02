@@ -52,7 +52,9 @@ glibc_needed() { objdump -T "$@" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -
 # release/licenses holds
 MUSL_VERSION=1.2.5
 musl_libc=$(rustc "+$RUST_VERSION" --print sysroot)/lib/rustlib/$musl/lib/self-contained/libc.a
-strings "$musl_libc" | grep -qx "$MUSL_VERSION" || { echo "Rust $RUST_VERSION's $musl links a musl other than $MUSL_VERSION: update release/licenses" >&2; exit 1; }
+# grep reads it all: `grep -q` would stop at the match and `strings`, still
+# writing, die of SIGPIPE, which pipefail takes for a failure
+strings "$musl_libc" | grep -Fx "$MUSL_VERSION" >/dev/null || { echo "Rust $RUST_VERSION's $musl links a musl other than $MUSL_VERSION: update release/licenses" >&2; exit 1; }
 
 # sandcastle, this checkout
 (cd "$root" && cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike)
