@@ -1,0 +1,90 @@
+# Binary releases (release/build.sh): the engine set with libkrun, and
+# libkrunfw with its corresponding source, for x86_64 and aarch64 Linux,
+# each built natively on its own architecture's runner. A self-hosted box
+# (fragment's docs/self-host; on Apple silicon a Lima VM, Debian 13) then
+# unpacks them instead of building sandcastle, libkrun and a kernel itself.
+# ubuntu-24.04's glibc (2.39) is older than Debian 13's (2.41).
+#
+# A pushed `v*` tag builds and attaches every tarball to a DRAFT release;
+# publishing it is a person's step. Whether a published release carries
+# libkrunfw is that person's call too (README, "What is not done"): its
+# tarballs are separate, so a draft can drop them. A pull request that
+# changes the build runs it in full and keeps the tarballs as artifacts,
+# publishing nothing.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bc bison flex libelf-dev elfutils python3-pyelftools cpio xz-utils patch
+      - name: Rust, as release/build.sh pins it
+        run: |
+          rust=$(sed -n 's/^RUST_VERSION=//p' release/build.sh)
+          rustup toolchain install "$rust" --profile minimal --target "$(uname -m)-unknown-linux-musl"
+      - name: build
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [ "$GITHUB_REF_TYPE" = tag ] || version=$(git rev-parse --short=12 HEAD)
+          release/build.sh dist "$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # each tarball once: the source tarball is the same from both builds
+      - name: check
+        run: |
+          cd dist
+          v=${GITHUB_REF_NAME#v}
+          for a in x86_64 aarch64; do
+            test -s "sandcastle-$v-linux-$a.tar.gz"
+            test -s "$(ls libkrunfw-*-linux-$a.tar.gz)"
+          done
+          sha256sum -c *.sha256
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "sandcastle $GITHUB_REF_NAME" --generate-notes
