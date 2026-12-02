@@ -122,7 +122,7 @@ NOTE
   built_on; } > "$s/BUILDINFO"
 pack "$s" "sandcastle-$version-linux-$arch.tar.gz"
 
-# libkrunfw's corresponding source (the same bytes from either architecture)
+# libkrunfw's corresponding source (a release publishes the x86_64 build's)
 src=$work/stage/libkrunfw-$LIBKRUNFW_VERSION-source
 rm -rf "$src"; mkdir -p "$src/tarballs"
 git -C "$fw" archive --format=tar --prefix="libkrunfw-$LIBKRUNFW_VERSION/" "$LIBKRUNFW_REV" | gzip -n > "$src/libkrunfw-$LIBKRUNFW_VERSION-$LIBKRUNFW_REV.tar.gz"

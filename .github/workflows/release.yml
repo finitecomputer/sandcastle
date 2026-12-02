@@ -53,6 +53,11 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           [ "$GITHUB_REF_TYPE" = tag ] || version=$(git rev-parse --short=12 HEAD)
           release/build.sh dist "$version"
+      # libkrunfw's source is the same for both: the release takes it from
+      # the x86_64 build alone, not whichever artifact unpacks last
+      - name: one copy of the source
+        if: runner.arch != 'X64'
+        run: rm dist/libkrunfw-*-source.tar.gz dist/libkrunfw-*-source.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ runner.arch }}
@@ -72,8 +77,8 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      # both architectures' tarballs, one source tarball (the same bytes
-      # from either build), each as its .sha256 says; then one SHA256SUMS
+      # both architectures' tarballs and the source tarball, each as its
+      # .sha256 says; then one SHA256SUMS
       - name: check
         run: |
           cd dist
