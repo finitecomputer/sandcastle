@@ -88,6 +88,11 @@ jobs:
           sha256sum -c *.sha256
           cat *.sha256 | sort -k2 > SHA256SUMS
           cat SHA256SUMS
+          # exactly the three assets, each once
+          test "$(wc -l < SHA256SUMS)" = 3
+          for f in "sandcastle-$v-linux-x86_64.tar.gz" "sandcastle-$v-linux-aarch64.tar.gz" libkrunfw-*-source.tar.gz; do
+            test "$(grep -c "  $f\$" SHA256SUMS)" = 1
+          done
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}

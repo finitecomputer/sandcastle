@@ -47,6 +47,12 @@ work=${SANDCASTLE_RELEASE_WORK:-$out/.work}
 mkdir -p "$work"
 cargo() { command cargo "+$RUST_VERSION" "$@"; }
 glibc_needed() { objdump -T "$@" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1; }
+# sandcastle-guest links the toolchain's own musl statically; its notice
+# (MIT) travels with it, so the musl it links must be the one whose notice
+# release/licenses holds
+MUSL_VERSION=1.2.5
+musl_libc=$(rustc "+$RUST_VERSION" --print sysroot)/lib/rustlib/$musl/lib/self-contained/libc.a
+strings "$musl_libc" | grep -qx "$MUSL_VERSION" || { echo "Rust $RUST_VERSION's $musl links a musl other than $MUSL_VERSION: update release/licenses" >&2; exit 1; }
 
 # sandcastle, this checkout
 (cd "$root" && cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike)
@@ -66,12 +72,20 @@ git -C "$fw" checkout -q --detach "$LIBKRUNFW_REV"
 mkdir -p "$fw/tarballs"
 [ -f "$fw/tarballs/$KERNEL_TARBALL" ] || curl -fsSL -o "$fw/tarballs/$KERNEL_TARBALL" "$KERNEL_URL"
 echo "$KERNEL_SHA256  $fw/tarballs/$KERNEL_TARBALL" | sha256sum -c --quiet
-if [ -z "$(find "$fw/prefix" -name 'libkrunfw.so.5.*' -type f 2>/dev/null)" ]; then
+# Built once per pin, in a clean tree (only the checked kernel tarball is
+# kept), into a prefix named by the pin: a work directory reused after a
+# pin moves never packs the old library under the new name.
+fwprefix=$work/libkrunfw-prefix-$LIBKRUNFW_REV
+if [ ! -e "$fwprefix/.built" ]; then
+  rm -rf "$fwprefix"
+  git -C "$fw" clean -fdxq -e tarballs
   # from inside its directory: libkrunfw's Makefile hands $(MAKEFLAGS) on
   # as words, and `make -C` puts `w` there, which the kernel takes as a target
-  (cd "$fw" && make -j"$(nproc)" && make PREFIX="$fw/prefix" install)
+  (cd "$fw" && make -j"$(nproc)" && make PREFIX="$fwprefix" install)
+  touch "$fwprefix/.built"
 fi
-fwlib=$(find "$fw/prefix" -name 'libkrunfw.so.5.*' -type f | head -1)
+fwlib=$(find "$fwprefix" -name "libkrunfw.so.$LIBKRUNFW_VERSION" -type f)
+[ -n "$fwlib" ] && [ "$(printf '%s\n' "$fwlib" | wc -l)" = 1 ] || { echo "no single libkrunfw.so.$LIBKRUNFW_VERSION in $fwprefix" >&2; exit 1; }
 
 built_on() {
   echo "built on: $(. /etc/os-release; echo "$PRETTY_NAME") $arch, glibc $(ldd --version | head -1 | awk '{print $NF}'), $(rustc "+$RUST_VERSION" --version)"
@@ -97,12 +111,15 @@ cp "$root/LICENSE" "$s/licenses/sandcastle-MIT"
 cp "$work/libkrun/LICENSE" "$s/licenses/libkrun-Apache-2.0"
 cp "$fw/LICENSE-LGPL-2.1-only" "$s/licenses/libkrunfw-LGPL-2.1-only"
 cp "$fw/LICENSE-GPL-2.0-only" "$s/licenses/libkrunfw-kernel-GPL-2.0-only"
+cp "$root/release/licenses/musl-$MUSL_VERSION-COPYRIGHT" "$s/licenses/musl-COPYRIGHT"
 cat > "$s/SOURCE.md" <<NOTE
 # Source
 
 - **sandcastle** (MIT, licenses/sandcastle-MIT):
   https://github.com/finitecomputer/sandcastle at $(git -C "$root" rev-parse HEAD).
   This tarball was built by its release/build.sh.
+- **musl** $MUSL_VERSION (MIT, licenses/musl-COPYRIGHT), linked statically into
+  bin/sandcastle-guest from the Rust $RUST_VERSION toolchain's $musl target.
 - **libkrun** (Apache-2.0, licenses/libkrun-Apache-2.0), lib/libkrun.so:
   https://github.com/containers/libkrun at $LIBKRUN_REV.
 - **libkrunfw** (LGPL-2.1-only, licenses/libkrunfw-LGPL-2.1-only), lib/libkrunfw.so.5,
@@ -125,7 +142,10 @@ pack "$s" "sandcastle-$version-linux-$arch.tar.gz"
 # libkrunfw's corresponding source (a release publishes the x86_64 build's)
 src=$work/stage/libkrunfw-$LIBKRUNFW_VERSION-source
 rm -rf "$src"; mkdir -p "$src/tarballs"
-git -C "$fw" archive --format=tar --prefix="libkrunfw-$LIBKRUNFW_VERSION/" "$LIBKRUNFW_REV" | gzip -n > "$src/libkrunfw-$LIBKRUNFW_VERSION-$LIBKRUNFW_REV.tar.gz"
+# Without qboot/ and initrd/: prebuilt binaries (qboot is GPL) that only
+# libkrunfw's SEV and TDX builds bundle; this build doesn't, so they are
+# no part of its source, and shipping them would be binaries without theirs.
+git -C "$fw" archive --format=tar --prefix="libkrunfw-$LIBKRUNFW_VERSION/" "$LIBKRUNFW_REV" -- . ':(exclude)qboot' ':(exclude)initrd' | gzip -n > "$src/libkrunfw-$LIBKRUNFW_VERSION-$LIBKRUNFW_REV.tar.gz"
 cp "$fw/tarballs/$KERNEL_TARBALL" "$src/tarballs/"
 cp "$root/release/build.sh" "$src/sandcastle-release-build.sh"
 cat > "$src/README" <<NOTE
@@ -134,7 +154,9 @@ it bundles ($KERNEL_TARBALL, sha256 $KERNEL_SHA256, GPL-2.0-only): the complete
 corresponding source of lib/libkrunfw.so.5 in sandcastle's release tarballs.
 
 To build it: unpack libkrunfw, put the kernel tarball in its tarballs/
-directory, then run \`make && make PREFIX=<dir> install\`.
+directory, then run \`make && make PREFIX=<dir> install\`. libkrunfw's qboot/
+and initrd/ are left out: only its SEV and TDX builds use them, and this one
+is neither.
 sandcastle-release-build.sh is the script that did that for the release.
 NOTE
 pack "$src" "$src_name"
