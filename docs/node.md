@@ -157,7 +157,11 @@ built before the setting existed ignores it and says neither.
 The front door sees the engine's address (here loopback) as the
 request's source. Whatever the front door trusts that address with, a
 guest gets too: a proxy that trusts loopback should serve guests on an
-address of its own.
+address of its own. The names are checked as the guest looked them up;
+once spliced, the guest's TLS name and Host header are its own, so the
+address should serve the listed names and nothing else (a listener kept
+for guests, refusing other names), not a proxy that also serves the
+box's private services.
 
 ### WebSockets through the engine's proxy
 
