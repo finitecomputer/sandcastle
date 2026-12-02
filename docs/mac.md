@@ -111,7 +111,7 @@ sandcastle (the engine, runner, node and driver, glibc; the guest,
 static musl):
 
 ```sh
-git clone -b arm64 https://github.com/futurepaul/sandcastle ~/src/sandcastle
+git clone https://github.com/finitecomputer/sandcastle ~/src/sandcastle
 cd ~/src/sandcastle
 cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike
 cargo build --release --locked -p sandcastle-guest --target aarch64-unknown-linux-musl
@@ -251,7 +251,7 @@ export KRUN_SPIKE_ROOT=~/spike
 **Pair it** (experimental; docs/node.md, Pairing): the box must let its
 people bring their own machines (fragment's `FRAGMENT_BYOC=on`;
 docs/self-host-lan.md, step 7), and `sandcastle-node` must have `pair`:
-step 5's binaries, built from the branch `node`, have it (and `arm64`).
+step 5's binaries, built from `main`, have it (and `arm64`).
 The CA is still copied in first (below, "The CA"). Then, in the VM, as
 your user:
 
