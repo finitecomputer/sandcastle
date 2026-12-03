@@ -97,9 +97,10 @@ pub struct Pulled {
     pub manifest_digest: Digest,
     pub manifest: Manifest,
     pub config: ImageConfig,
-    /// Its config's `rootfs.diff_ids` (the config's digest is the
-    /// manifest's `config.digest`, checked against its bytes).
-    pub diff_ids: Vec<Digest>,
+    /// Its config's `rootfs.diff_ids`, if it says them well formed (the
+    /// config's digest is the manifest's `config.digest`, checked against
+    /// its bytes). Only a release image's host build needs them.
+    pub diff_ids: Option<Vec<Digest>>,
 }
 
 impl Registry {
@@ -236,7 +237,7 @@ impl Registry {
         let (config_bytes, _) = self.document(r, self.url(r, "blobs", &manifest.config.digest.to_string())?, "*/*").await?;
         manifest.config.digest.check(&config_bytes)?;
         let config = manifest::parse_config(&config_bytes, os, arch)?;
-        let diff_ids = manifest::diff_ids(&config_bytes)?;
+        let diff_ids = manifest::diff_ids(&config_bytes).ok();
         Ok(Pulled { manifest_digest, manifest, config, diff_ids })
     }
 

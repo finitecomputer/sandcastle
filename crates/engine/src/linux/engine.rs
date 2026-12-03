@@ -492,7 +492,7 @@ impl Engine {
                 for l in &pulled.manifest.layers {
                     blobs.push(reg.blob(&r, l, &self.config.blobs()).await.map_err(|e| ApiError::Internal(format!("{reference}: {e}")))?);
                 }
-                self.build(reference, &digest, pulled.config, &pulled.manifest.config.digest, &pulled.diff_ids, &pulled.manifest.layers, &blobs).await?
+                self.build(reference, &digest, pulled.config, &pulled.manifest.config.digest, pulled.diff_ids.as_deref(), &pulled.manifest.layers, &blobs).await?
             }
         };
         let refs = {
@@ -533,7 +533,9 @@ impl Engine {
         }
         let config = sandcastle_rootfs::manifest::parse_config(&config_bytes, HOST_OS, HOST_ARCH).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let config_digest = sandcastle_rootfs::Digest::of(&config_bytes);
-        let diff_ids = sandcastle_rootfs::manifest::diff_ids(&config_bytes).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        // only a release image's host build needs them: an image whose
+        // config does not say them well formed builds in a VM, as before
+        let diff_ids = sandcastle_rootfs::manifest::diff_ids(&config_bytes).ok();
         let blobs_dir = self.config.blobs().join("sha256");
         std::fs::create_dir_all(&blobs_dir).map_err(internal("the blob store"))?;
         let mut layers: Vec<sandcastle_rootfs::Descriptor> = Vec::new();
@@ -592,7 +594,7 @@ impl Engine {
             .unwrap_or_else(|| digest.clone());
         let mut meta = match self.image_by_digest(&digest) {
             Ok(m) => m,
-            Err(_) => self.build(&reference, &digest, config, &config_digest, &diff_ids, &layers, &blobs).await?,
+            Err(_) => self.build(&reference, &digest, config, &config_digest, diff_ids.as_deref(), &layers, &blobs).await?,
         };
         // An image built before under another name answers to this one too.
         meta.reference = reference.clone();
@@ -623,7 +625,7 @@ impl Engine {
         digest: &str,
         config: ImageConfig,
         image: &sandcastle_rootfs::Digest,
-        diff_ids: &[sandcastle_rootfs::Digest],
+        diff_ids: Option<&[sandcastle_rootfs::Digest]>,
         layers: &[sandcastle_rootfs::Descriptor],
         blobs: &[PathBuf],
     ) -> Result<ImageMeta, ApiError> {
@@ -634,25 +636,50 @@ impl Engine {
         let _ = std::fs::remove_file(&target);
         let compressed: u64 = layers.iter().map(|l| l.size).sum();
         let bytes = (compressed * 4 + (512 << 20)).clamp(1 << 30, sandcastle_rootfs::ext4::DISK_BYTES_MAX);
-        let on_host = self.builds_on(image) == crate::trust::Build::Host;
-        if on_host {
-            let (staging, t2, l2, b2, d2) = (dir.join("root.staging"), target.clone(), layers.to_vec(), blobs.to_vec(), diff_ids.to_vec());
-            let applied = tokio::task::spawn_blocking(move || super::direct::build(&staging, &t2, bytes, &l2, &b2, &d2))
-                .await
-                .map_err(|e| ApiError::Internal(e.to_string()))?
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&target);
-                    ApiError::Internal(format!("{reference}: {e}"))
-                })?;
-            eprintln!(
-                "sandcastle-engine: {reference}: a release image ({image}), built on this host: {} entries, {} whiteouts, {} special files, {} xattrs, {} skipped",
-                applied.entries, applied.whiteouts, applied.specials, applied.xattrs, applied.skipped
-            );
-        } else {
+        let listed = self.builds_on(image) == crate::trust::Build::Host;
+        let mut on_host = false;
+        let mut built = target.clone();
+        match (listed, diff_ids) {
+            (true, None) => eprintln!("sandcastle-engine: {reference}: a release image ({image}) whose config says no layers' digests: it builds in a VM"),
+            (true, Some(ids)) => {
+                let work = super::direct::private_dir(&self.config.tmp(), "host-build", &state::snapshot_id(&random16().map_err(internal("an id"))?))
+                    .map_err(internal("a build's directory"))?;
+                let (w2, l2, b2, d2) = (work.clone(), layers.to_vec(), blobs.to_vec(), ids.to_vec());
+                let r = tokio::task::spawn_blocking(move || super::direct::build(Path::new("/proc/self/exe"), &w2, bytes, &l2, &b2, &d2))
+                    .await
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                match r {
+                    Ok((disk, applied)) => {
+                        eprintln!(
+                            "sandcastle-engine: {reference}: a release image ({image}), built on this host: {} entries, {} whiteouts, {} special files, {} xattrs, {} skipped",
+                            applied.entries, applied.whiteouts, applied.specials, applied.xattrs, applied.skipped
+                        );
+                        on_host = true;
+                        built = disk;
+                    }
+                    Err(super::direct::HostBuildError::Ineligible(e)) => {
+                        let _ = std::fs::remove_dir_all(&work);
+                        eprintln!("sandcastle-engine: {reference}: a release image ({image}), but {e}: it builds in a VM");
+                    }
+                    Err(super::direct::HostBuildError::Failed(e)) => {
+                        let _ = std::fs::remove_dir_all(&work);
+                        return Err(ApiError::Internal(format!("{reference}: {e}")));
+                    }
+                }
+            }
+            (false, _) => {}
+        }
+        if !on_host {
             self.build_in_vm(reference, digest, &target, bytes, layers, blobs).await?;
         }
         let root = dir.join("root.ext4");
-        std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
+        let published = std::fs::rename(&built, &root);
+        if on_host {
+            if let Some(work) = built.parent() {
+                let _ = std::fs::remove_dir_all(work);
+            }
+        }
+        published.map_err(internal("publishing an image"))?;
         mode(&root, 0o444).map_err(internal("an image's mode"))?;
         let meta = ImageMeta {
             reference: reference.into(),

@@ -5,17 +5,24 @@
 //! - `reset --config <path> --cgroup <dir> [--all]`: as root, end every VM
 //!   in the engine's subtree and hand the node user's files back; with
 //!   `--all`, remove the engine's whole state directory.
+//! - `unpack <tree> <compression>...`: the engine's own, for a release
+//!   image's host build (linux/direct.rs): as root, chroot into `<tree>`
+//!   and apply each layer, read from descriptors 3, 4, ... (none, gzip or
+//!   zstd), then print what was applied.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: sandcastle-engine serve --config <path> | reset --config <path> --cgroup <dir> [--all]");
+    eprintln!("usage: sandcastle-engine serve --config <path> | reset --config <path> --cgroup <dir> [--all] | unpack <tree> <none|gzip|zstd>...");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("unpack") {
+        return unpack(&args[1..]);
+    }
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let Some(config) = flag("--config") else { return usage() };
     let config: sandcastle_engine::EngineConfig = match std::fs::read(&config)
@@ -36,6 +43,39 @@ fn main() -> ExitCode {
         },
         _ => usage(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unpack(args: &[String]) -> ExitCode {
+    use sandcastle_engine::linux::direct;
+    let Some((tree, kinds)) = args.split_first() else { return usage() };
+    if kinds.is_empty() || kinds.len() > sandcastle_rootfs::LAYERS_MAX {
+        return usage();
+    }
+    let mut layers = Vec::with_capacity(kinds.len());
+    for (i, k) in kinds.iter().enumerate() {
+        let Some(c) = direct::kind(k) else { return usage() };
+        // SAFETY: the engine placed layer i's file at this descriptor
+        // before exec (direct::build); it is this process's alone.
+        let f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(direct::layer_fd(i)) };
+        layers.push((f, c));
+    }
+    match direct::unpack_confined(std::path::Path::new(tree), layers) {
+        Ok(a) => {
+            println!("{} {} {} {} {}", a.entries, a.whiteouts, a.skipped, a.specials, a.xattrs);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sandcastle-engine unpack: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unpack(_: &[String]) -> ExitCode {
+    eprintln!("sandcastle-engine: unpack runs on Linux");
+    ExitCode::FAILURE
 }
 
 #[cfg(target_os = "linux")]

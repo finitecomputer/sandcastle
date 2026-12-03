@@ -84,28 +84,70 @@ pub fn build_for(list: &Result<Option<BTreeSet<Digest>>, TrustError>, image: &Di
     }
 }
 
-/// The list at `path`, if the engine names one: read without following a
-/// link, its owner and its directory's checked first.
+/// The list at `path`, if the engine names one. Walked from `/` one
+/// directory at a time, each opened relative to the one before without
+/// following a link, and each root's and writable by root alone; the file
+/// then opened relative to the last, without following a link or waiting
+/// on a FIFO, and read only if it is a regular file, root's alone. What is
+/// read is the file in the directories checked, never another a swap
+/// along the path would name.
 #[cfg(target_os = "linux")]
 pub fn read(path: Option<&std::path::Path>) -> Result<Option<BTreeSet<Digest>>, TrustError> {
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     let Some(path) = path else { return Ok(None) };
-    let dir = path.parent().ok_or_else(|| TrustError::Io("a file with no directory".into()))?;
-    let d = std::fs::metadata(dir).map_err(|e| TrustError::Io(format!("{}: {e}", dir.display())))?;
-    check_owner("its directory", d.uid(), d.mode())?;
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| TrustError::Io(format!("{}: {e}", path.display())))?;
-    let m = f.metadata().map_err(|e| TrustError::Io(e.to_string()))?;
-    if !m.is_file() {
+    let io = |what: &str| TrustError::Io(format!("{what}: {}", std::io::Error::last_os_error()));
+    let stat = |fd: &OwnedFd| -> Result<libc::stat, TrustError> {
+        // SAFETY: fstat on an open descriptor into a zeroed struct.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io("fstat"));
+        }
+        Ok(st)
+    };
+    let names: Vec<std::ffi::CString> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(std::ffi::CString::new(n.as_bytes()).map_err(|_| TrustError::Io("a NUL in the path".into()))),
+            _ => None,
+        })
+        .collect::<Result<_, _>>()?;
+    let Some((file, dirs)) = names.split_last() else { return Err(TrustError::Io("no file named".into())) };
+    // SAFETY: open of a constant path; the descriptor is owned at once.
+    let dir = unsafe { libc::open(c"/".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if dir < 0 {
+        return Err(io("/"));
+    }
+    // SAFETY: dir was just opened and is owned here alone.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(dir) };
+    let st = stat(&dir)?;
+    check_owner("a directory on its path", st.st_uid, st.st_mode)?;
+    for name in dirs {
+        // SAFETY: openat relative to an open directory, a NUL-terminated name.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io(&format!("{}", path.display())));
+        }
+        // SAFETY: fd was just opened and is owned here alone.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        let st = stat(&dir)?;
+        check_owner("a directory on its path", st.st_uid, st.st_mode)?;
+    }
+    // SAFETY: as above; O_NONBLOCK so a FIFO put in its place never blocks.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), file.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io(&format!("{}", path.display())));
+    }
+    // SAFETY: fd was just opened and is owned here alone.
+    let f = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = stat(&f)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(TrustError::NotAFile);
     }
-    check_owner("the file", m.uid(), m.mode())?;
+    check_owner("the file", st.st_uid, st.st_mode)?;
     let mut bytes = Vec::new();
-    (&mut f).take(FILE_BYTES_MAX + 1).read_to_end(&mut bytes).map_err(|e| TrustError::Io(e.to_string()))?;
+    std::fs::File::from(f).take(FILE_BYTES_MAX + 1).read_to_end(&mut bytes).map_err(|e| TrustError::Io(e.to_string()))?;
     parse(&bytes).map(Some)
 }
 
@@ -163,6 +205,8 @@ mod tests {
         let f = dir.join("images.json");
         std::fs::write(&f, format!(r#"{{"images": ["sha256:{}"]}}"#, "a".repeat(64))).unwrap();
         let read = read(Some(&f));
+        // refused at the first directory or file on its path that is not
+        // root's alone (here the scratch directory, or /tmp's sticky 1777)
         assert!(matches!(read, Err(TrustError::Owner { .. })), "{read:?}");
         assert_eq!(build_for(&read, &d('a')), Build::Vm);
         assert_eq!(super::read(None), Ok(None));
