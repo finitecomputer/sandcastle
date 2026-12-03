@@ -49,6 +49,9 @@ pub enum HostBuildError {
 /// any is unpacked: each blob opened once, its decoded bytes hashed, the
 /// same file handed back rewound, with how it is compressed.
 pub fn check(layers: &[Descriptor], blobs: &[PathBuf], diff_ids: &[Digest]) -> Result<Vec<(File, Compression)>, String> {
+    if layers.is_empty() {
+        return Err("an image with no layers".into());
+    }
     if layers.len() != diff_ids.len() || layers.len() != blobs.len() || layers.len() > sandcastle_rootfs::LAYERS_MAX {
         return Err(format!("{} layers, {} blobs and {} diff ids: the image's config names other layers", layers.len(), blobs.len(), diff_ids.len()));
     }
@@ -255,6 +258,9 @@ mod tests {
         pl.digest = pid.clone();
         assert!(check(std::slice::from_ref(&pl), std::slice::from_ref(&pb), std::slice::from_ref(&pid)).unwrap_err().contains("unpacks to"));
         assert!(check(&[l.clone(), pl], &[b.clone(), pb], std::slice::from_ref(&other)).unwrap_err().contains("diff ids"));
+        // an image of no layers (a pull may say so): the VM builds it
+        let none = build(Path::new("/nonexistent"), &work, 64 << 20, &[], &[], &[]).unwrap_err();
+        assert!(matches!(&none, HostBuildError::Ineligible(e) if e.contains("no layers")), "{none:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

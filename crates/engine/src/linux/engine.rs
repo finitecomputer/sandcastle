@@ -240,6 +240,13 @@ impl Engine {
         for d in [c.state_dir.clone(), c.vms(), c.images(), c.blobs(), c.boot(), c.snapshots(), c.data(), c.ca(), c.tmp()] {
             std::fs::create_dir_all(&d).map_err(internal("making the state directories"))?;
         }
+        // A host build an engine that ended mid-way left (direct.rs): its
+        // directory, nothing published from it.
+        for e in std::fs::read_dir(c.tmp()).map_err(internal("reading tmp/"))?.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with("host-build-")) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
         // Only root and the engine's clients traverse to a VM's sockets.
         for d in [c.state_dir.clone(), c.vms()] {
             chown(&d, 0, c.client_gid).map_err(internal("owning the state directory"))?;
@@ -637,50 +644,50 @@ impl Engine {
         let compressed: u64 = layers.iter().map(|l| l.size).sum();
         let bytes = (compressed * 4 + (512 << 20)).clamp(1 << 30, sandcastle_rootfs::ext4::DISK_BYTES_MAX);
         let listed = self.builds_on(image) == crate::trust::Build::Host;
+        let root = dir.join("root.ext4");
         let mut on_host = false;
-        let mut built = target.clone();
         match (listed, diff_ids) {
             (true, None) => eprintln!("sandcastle-engine: {reference}: a release image ({image}) whose config says no layers' digests: it builds in a VM"),
             (true, Some(ids)) => {
                 let work = super::direct::private_dir(&self.config.tmp(), "host-build", &state::snapshot_id(&random16().map_err(internal("an id"))?))
                     .map_err(internal("a build's directory"))?;
-                let (w2, l2, b2, d2) = (work.clone(), layers.to_vec(), blobs.to_vec(), ids.to_vec());
-                let r = tokio::task::spawn_blocking(move || super::direct::build(Path::new("/proc/self/exe"), &w2, bytes, &l2, &b2, &d2))
-                    .await
-                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+                let (w2, l2, b2, d2, root2) = (work.clone(), layers.to_vec(), blobs.to_vec(), ids.to_vec(), root.clone());
+                // The worker publishes its disk and removes its directory
+                // itself: a request dropped while it runs (the worker runs
+                // on) leaves neither a disk nor a directory behind.
+                let r = tokio::task::spawn_blocking(move || {
+                    let r = super::direct::build(Path::new("/proc/self/exe"), &w2, bytes, &l2, &b2, &d2).and_then(|(disk, applied)| {
+                        std::fs::rename(&disk, &root2)
+                            .and_then(|()| mode(&root2, 0o444))
+                            .map_err(|e| super::direct::HostBuildError::Failed(format!("publishing an image: {e}")))?;
+                        Ok(applied)
+                    });
+                    let _ = std::fs::remove_dir_all(&w2);
+                    r
+                })
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
                 match r {
-                    Ok((disk, applied)) => {
+                    Ok(applied) => {
                         eprintln!(
                             "sandcastle-engine: {reference}: a release image ({image}), built on this host: {} entries, {} whiteouts, {} special files, {} xattrs, {} skipped",
                             applied.entries, applied.whiteouts, applied.specials, applied.xattrs, applied.skipped
                         );
                         on_host = true;
-                        built = disk;
                     }
                     Err(super::direct::HostBuildError::Ineligible(e)) => {
-                        let _ = std::fs::remove_dir_all(&work);
                         eprintln!("sandcastle-engine: {reference}: a release image ({image}), but {e}: it builds in a VM");
                     }
-                    Err(super::direct::HostBuildError::Failed(e)) => {
-                        let _ = std::fs::remove_dir_all(&work);
-                        return Err(ApiError::Internal(format!("{reference}: {e}")));
-                    }
+                    Err(super::direct::HostBuildError::Failed(e)) => return Err(ApiError::Internal(format!("{reference}: {e}"))),
                 }
             }
             (false, _) => {}
         }
         if !on_host {
             self.build_in_vm(reference, digest, &target, bytes, layers, blobs).await?;
+            std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
+            mode(&root, 0o444).map_err(internal("an image's mode"))?;
         }
-        let root = dir.join("root.ext4");
-        let published = std::fs::rename(&built, &root);
-        if on_host {
-            if let Some(work) = built.parent() {
-                let _ = std::fs::remove_dir_all(work);
-            }
-        }
-        published.map_err(internal("publishing an image"))?;
-        mode(&root, 0o444).map_err(internal("an image's mode"))?;
         let meta = ImageMeta {
             reference: reference.into(),
             digest: digest.into(),
