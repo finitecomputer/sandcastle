@@ -137,6 +137,13 @@ fn run(
         super::net::configure(n, mounts::ROOT).map_err(io("configuring the network"))?;
     }
 
+    // The trim's own thread, before the PID namespace below: it never
+    // forks. A guest that cannot mount cgroup2 runs without it.
+    match sys::mount(&mounts::cgroup()) {
+        Ok(()) => super::trim::spawn(),
+        Err(e) => eprintln!("sandcastle-guest: memory trim off: mounting cgroup2: {e}"),
+    }
+
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(io("the runtime"))?;
     let listener = sys::vsock_listen(sandcastle_wire::PORT_AGENT, true).map_err(io("listening for the agent"))?;
     // Every process this thread forks from now on is in the workload's PID
@@ -149,7 +156,10 @@ fn run(
         let pid = child.id().expect("a running child has a pid");
         let mnt = std::fs::File::open(format!("/proc/{pid}/ns/mnt")).map_err(io("the workload's mount namespace"))?;
         let ctx = Arc::new(Ctx::new(OwnedFd::from(mnt), pid as libc::pid_t));
-        let listener = AsyncFd::new(listener).map_err(io("registering the agent"))?;
+        // SAFETY: `listener` is the vsock socket just bound, owned by the
+        // AsyncFd until it drops, so the fd stays open and the same.
+        let listener =
+            unsafe { AsyncFd::register(listener) }.map_err(|e| io("registering the agent")(e.into()))?;
         life.send(&Event::Ready { uptime_ms: sys::uptime_ms() })?;
         let _ = std::io::stdout().flush();
         // From here the lifecycle channel carries the entrypoint's output

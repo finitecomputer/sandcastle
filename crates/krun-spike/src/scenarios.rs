@@ -17,7 +17,7 @@ use crate::layout::Layout;
 use crate::node::{agent_err, engine_err, start, with_data, Ctr, Node};
 use crate::{stats, Error};
 
-pub const BUSYBOX: &str = "busybox:1.37.0";
+pub const BUSYBOX: &str = "busybox:1.38.0";
 pub const ECHO_SERVER: &str = "jmalloc/echo-server:v0.3.7";
 pub const SLEEP_FOREVER: &[&str] = &["/bin/sh", "-c", "while :; do sleep 3600; done"];
 
@@ -27,7 +27,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 pub fn dispatch(layout: &Layout, args: &[String]) -> Result<Value, Error> {
     let Some(cmd) = args.first() else {
-        return Err(Error::msg("a scenario: boot, fresh-root, exec, port, egress, hermes, hermes-memory, hermes-trace, hermes-snapshot, crash, parity, probe, census, reset, pull"));
+        return Err(Error::msg("a scenario: boot, fresh-root, exec, port, egress, hermes, hermes-memory, memory-return, hermes-trace, hermes-snapshot, crash, parity, probe, census, reset, pull"));
     };
     let n: usize = flag(args, "--n").map(|s| s.parse().unwrap_or(10)).unwrap_or(10);
     let v = match cmd.as_str() {
@@ -51,6 +51,14 @@ pub fn dispatch(layout: &Layout, args: &[String]) -> Result<Value, Error> {
                 "egress" => crate::egress::scenario(layout, &node)?,
                 "hermes" => crate::hermes::scenario(&node, n)?,
                 "hermes-memory" => crate::hermes::memory_scenario(&node)?,
+                "memory-return" => {
+                    let o = crate::memory::Opts {
+                        phases: flag(args, "--phases").unwrap_or("anon,cache").split(',').map(String::from).collect(),
+                        gib: flag(args, "--gib").and_then(|v| v.parse().ok()).unwrap_or(2),
+                        idle_s: flag(args, "--idle").and_then(|v| v.parse().ok()).unwrap_or(120),
+                    };
+                    crate::memory::scenario(&node, &o)?
+                }
                 "hermes-trace" => {
                     let all = |name: &str| -> Vec<&str> {
                         args.iter().enumerate().filter(|(_, a)| *a == name).filter_map(|(i, _)| args.get(i + 1).map(String::as_str)).collect()
@@ -94,8 +102,8 @@ fn versions(layout: &Layout) -> Value {
         std::fs::read(&p).map(|b| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&b))[..16].to_string()).unwrap_or_default()
     };
     json!({
-        "libkrun": "b63baa1895c60d58b731fdebb9180ba266292848",
-        "libkrunfw": "f6a710faaa8cfe3b67a4bcdadb082c2183a914f1 (5.6.2, linux 6.12.109)",
+        "libkrun": "c9327bda52ee0c93d803ee12f409fc6b52c52fab",
+        "libkrunfw": "a9320d977080d548bca059ac8883b4acfb13ba61 (5.6.3, linux 6.12.115)",
         "guest_sha256_16": sha(layout.bin("sandcastle-guest")),
         "runner_sha256_16": sha(layout.bin("sandcastle-vm")),
         "engine_sha256_16": sha(layout.bin("sandcastle-engine")),

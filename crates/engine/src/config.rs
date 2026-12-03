@@ -38,14 +38,28 @@ pub struct EngineConfig {
     #[serde(default)]
     pub seccomp: sandcastle_vm::jail::SeccompMode,
     /// The host's shared libraries a VM's runner loads libkrun's
-    /// dependencies from, each bound read-only into its jail, under `/usr`:
-    /// Debian's layout by default; Arch's is `/usr/lib`.
+    /// dependencies from, and its ELF interpreter, each bound read-only
+    /// into its jail, under `/usr`: a directory, or a single file (a link
+    /// to one is followed). Debian's layout for this architecture by
+    /// default; Arch's is `/usr/lib`.
     #[serde(default = "debian_libs")]
     pub system_libs: Vec<PathBuf>,
+    /// The node's front door: its own names, and the address serving each
+    /// port of theirs, which a VM reaches though the guard refuses the
+    /// node's own and private addresses (`sandcastle_egress::rules::FrontDoor`).
+    /// None by default.
+    #[serde(default)]
+    pub front_door: Option<sandcastle_egress::rules::FrontDoor>,
 }
 
+/// Debian's: the multiarch directory, and the interpreter where it lies
+/// outside it (amd64's `/usr/lib64/ld-linux-x86-64.so.2`, arm64's
+/// `/usr/lib/ld-linux-aarch64.so.1`).
 fn debian_libs() -> Vec<PathBuf> {
-    vec!["/usr/lib/x86_64-linux-gnu".into(), "/usr/lib64".into()]
+    #[cfg(target_arch = "x86_64")]
+    return vec!["/usr/lib/x86_64-linux-gnu".into(), "/usr/lib64".into()];
+    #[cfg(target_arch = "aarch64")]
+    return vec!["/usr/lib/aarch64-linux-gnu".into(), "/usr/lib/ld-linux-aarch64.so.1".into()];
 }
 
 fn yes() -> bool {
@@ -85,12 +99,36 @@ impl EngineConfig {
         if self.memory_mib_max == 0 {
             return Err(ConfigError("memory_mib_max: above 0".into()));
         }
+        self.door()?;
         // The socket path's room: `vms/<slot>/lifecycle.sock` must fit.
         let probe = self.state_dir.join(format!("vms/{}/lifecycle.sock", self.vms_max));
         if probe.as_os_str().len() > sandcastle_vm::config::SOCKET_PATH_BYTES_MAX {
             return Err(ConfigError("state_dir: too long for a VM's sockets".into()));
         }
         Ok(())
+    }
+
+    /// `system_libs` as the host has them: (directories, files), or the
+    /// first that is neither.
+    pub fn system_mounts(&self) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ConfigError> {
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        for p in &self.system_libs {
+            match std::fs::metadata(p) {
+                Ok(m) if m.is_dir() => dirs.push(p.clone()),
+                Ok(m) if m.is_file() => files.push(p.clone()),
+                Ok(_) => return Err(ConfigError(format!("system_libs: {} is neither a directory nor a file", p.display()))),
+                Err(e) => return Err(ConfigError(format!("system_libs: {}: {e}", p.display()))),
+            }
+        }
+        Ok((dirs, files))
+    }
+
+    /// The front door, checked; none when the config names none.
+    pub fn door(&self) -> Result<sandcastle_egress::rules::Door, ConfigError> {
+        match &self.front_door {
+            Some(f) => f.compile().map_err(|e| ConfigError(e.to_string())),
+            None => Ok(Default::default()),
+        }
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -154,6 +192,7 @@ pub(crate) mod tests {
             pull: true,
             seccomp: sandcastle_vm::jail::SeccompMode::Enforce,
             system_libs: debian_libs(),
+            front_door: None,
         }
     }
 
@@ -175,16 +214,65 @@ pub(crate) mod tests {
         assert_eq!(config().run_dir(3), PathBuf::from("/var/lib/sandcastle-engine/vms/3"));
     }
 
-    // Goal: a config that names no system libraries gets Debian's, as
-    // before, and one that names them (Arch's /usr/lib) gets those.
+    // Goal: a config that names no system libraries gets Debian's for
+    // this architecture, as before on x86_64, and one that names them
+    // (Arch's /usr/lib) gets those.
     #[test]
     fn system_libs() {
         let mut v = serde_json::to_value(config()).unwrap();
         v.as_object_mut().unwrap().remove("system_libs");
         let c: EngineConfig = serde_json::from_value(v.clone()).unwrap();
+        #[cfg(target_arch = "x86_64")]
         assert_eq!(c.system_libs, vec![PathBuf::from("/usr/lib/x86_64-linux-gnu"), PathBuf::from("/usr/lib64")]);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(c.system_libs, vec![PathBuf::from("/usr/lib/aarch64-linux-gnu"), PathBuf::from("/usr/lib/ld-linux-aarch64.so.1")]);
         v["system_libs"] = serde_json::json!(["/usr/lib"]);
         let c: EngineConfig = serde_json::from_value(v).unwrap();
         assert_eq!(c.system_libs, vec![PathBuf::from("/usr/lib")]);
+    }
+
+    // Goal: a config with no front door has none, as every config before
+    // it; one names it as an operator writes it (a port's number a JSON
+    // key); a misspelt field, a port that is no number, or a door that
+    // fails its checks refuses the config at start.
+    #[test]
+    fn front_door() {
+        let v = serde_json::to_value(config()).unwrap();
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("front_door");
+        let c: EngineConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(c.front_door, None);
+        c.validate().unwrap();
+        let with = |door: serde_json::Value| {
+            let mut v = v.clone();
+            v["front_door"] = door;
+            serde_json::from_value::<EngineConfig>(v)
+        };
+        let c = with(serde_json::json!({"hosts": ["box.example.org", "*.box.example.org"], "ports": {"443": "127.0.0.1:8791"}})).unwrap();
+        c.validate().unwrap();
+        let door = c.front_door.as_ref().unwrap();
+        assert_eq!((door.hosts.len(), door.ports.get(&443).copied()), (2, Some("127.0.0.1:8791".parse().unwrap())));
+        assert!(with(serde_json::json!({"host": ["box.example.org"], "ports": {"443": "127.0.0.1:8791"}})).is_err());
+        assert!(with(serde_json::json!({"hosts": ["box.example.org"], "ports": {"https": "127.0.0.1:8791"}})).is_err());
+        assert!(with(serde_json::json!({"hosts": ["box.example.org"], "ports": {"443": "127.0.0.1"}})).is_err());
+        let star = with(serde_json::json!({"hosts": ["*"], "ports": {"443": "127.0.0.1:8791"}})).unwrap();
+        assert!(star.validate().unwrap_err().0.contains("front_door"));
+    }
+
+    // Goal: each system path is sorted by what the host has there, a link
+    // followed to what it names; a missing one is refused by name.
+    #[test]
+    fn system_mounts_follow_the_host() {
+        let root = std::env::temp_dir().join(format!("sc-system-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("multiarch")).unwrap();
+        std::fs::write(root.join("multiarch/ld.so"), b"").unwrap();
+        std::os::unix::fs::symlink("multiarch/ld.so", root.join("ld.so")).unwrap();
+        let mut c = config();
+        c.system_libs = vec![root.join("multiarch"), root.join("ld.so")];
+        assert_eq!(c.system_mounts().unwrap(), (vec![root.join("multiarch")], vec![root.join("ld.so")]));
+        c.system_libs.push(root.join("missing"));
+        assert!(c.system_mounts().unwrap_err().0.contains("missing"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
