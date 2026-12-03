@@ -97,6 +97,9 @@ pub struct Pulled {
     pub manifest_digest: Digest,
     pub manifest: Manifest,
     pub config: ImageConfig,
+    /// Its config's `rootfs.diff_ids` (the config's digest is the
+    /// manifest's `config.digest`, checked against its bytes).
+    pub diff_ids: Vec<Digest>,
 }
 
 impl Registry {
@@ -233,7 +236,8 @@ impl Registry {
         let (config_bytes, _) = self.document(r, self.url(r, "blobs", &manifest.config.digest.to_string())?, "*/*").await?;
         manifest.config.digest.check(&config_bytes)?;
         let config = manifest::parse_config(&config_bytes, os, arch)?;
-        Ok(Pulled { manifest_digest, manifest, config })
+        let diff_ids = manifest::diff_ids(&config_bytes)?;
+        Ok(Pulled { manifest_digest, manifest, config, diff_ids })
     }
 
     /// The blob at `store/sha256/<hex>`, downloaded if it is not there yet,

@@ -64,6 +64,10 @@ pub struct ImageMeta {
     pub compressed_bytes: u64,
     pub layers: usize,
     pub build_ms: u64,
+    /// Built on the engine's host, a release image (trust.rs); otherwise
+    /// in a build VM. Absent from an image built before this was said.
+    #[serde(default)]
+    pub built_on_host: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,7 +492,7 @@ impl Engine {
                 for l in &pulled.manifest.layers {
                     blobs.push(reg.blob(&r, l, &self.config.blobs()).await.map_err(|e| ApiError::Internal(format!("{reference}: {e}")))?);
                 }
-                self.build(reference, &digest, pulled.config, &pulled.manifest.layers, &blobs).await?
+                self.build(reference, &digest, pulled.config, &pulled.manifest.config.digest, &pulled.diff_ids, &pulled.manifest.layers, &blobs).await?
             }
         };
         let refs = {
@@ -529,6 +533,7 @@ impl Engine {
         }
         let config = sandcastle_rootfs::manifest::parse_config(&config_bytes, HOST_OS, HOST_ARCH).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let config_digest = sandcastle_rootfs::Digest::of(&config_bytes);
+        let diff_ids = sandcastle_rootfs::manifest::diff_ids(&config_bytes).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let blobs_dir = self.config.blobs().join("sha256");
         std::fs::create_dir_all(&blobs_dir).map_err(internal("the blob store"))?;
         let mut layers: Vec<sandcastle_rootfs::Descriptor> = Vec::new();
@@ -587,7 +592,7 @@ impl Engine {
             .unwrap_or_else(|| digest.clone());
         let mut meta = match self.image_by_digest(&digest) {
             Ok(m) => m,
-            Err(_) => self.build(&reference, &digest, config, &layers, &blobs).await?,
+            Err(_) => self.build(&reference, &digest, config, &config_digest, &diff_ids, &layers, &blobs).await?,
         };
         // An image built before under another name answers to this one too.
         meta.reference = reference.clone();
@@ -600,11 +605,25 @@ impl Engine {
         Ok(meta)
     }
 
+    /// `image` (its id: the digest of its config, as the engine read it)
+    /// builds on this host if the release's list names it (trust.rs), and
+    /// in a build VM otherwise; the list is read as each build starts.
+    fn builds_on(&self, image: &sandcastle_rootfs::Digest) -> crate::trust::Build {
+        let list = crate::trust::read(self.config.trusted_images.as_deref());
+        if let (Err(e), Some(p)) = (&list, &self.config.trusted_images) {
+            eprintln!("sandcastle-engine: trusted images ({}): {e}; every image builds in a VM", p.display());
+        }
+        crate::trust::build_for(&list, image)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         &self,
         reference: &str,
         digest: &str,
         config: ImageConfig,
+        image: &sandcastle_rootfs::Digest,
+        diff_ids: &[sandcastle_rootfs::Digest],
         layers: &[sandcastle_rootfs::Descriptor],
         blobs: &[PathBuf],
     ) -> Result<ImageMeta, ApiError> {
@@ -615,7 +634,46 @@ impl Engine {
         let _ = std::fs::remove_file(&target);
         let compressed: u64 = layers.iter().map(|l| l.size).sum();
         let bytes = (compressed * 4 + (512 << 20)).clamp(1 << 30, sandcastle_rootfs::ext4::DISK_BYTES_MAX);
-        sandcastle_rootfs::ext4::make(&target, bytes, false, None).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let on_host = self.builds_on(image) == crate::trust::Build::Host;
+        if on_host {
+            let (staging, t2, l2, b2, d2) = (dir.join("root.staging"), target.clone(), layers.to_vec(), blobs.to_vec(), diff_ids.to_vec());
+            let applied = tokio::task::spawn_blocking(move || super::direct::build(&staging, &t2, bytes, &l2, &b2, &d2))
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&target);
+                    ApiError::Internal(format!("{reference}: {e}"))
+                })?;
+            eprintln!(
+                "sandcastle-engine: {reference}: a release image ({image}), built on this host: {} entries, {} whiteouts, {} special files, {} xattrs, {} skipped",
+                applied.entries, applied.whiteouts, applied.specials, applied.xattrs, applied.skipped
+            );
+        } else {
+            self.build_in_vm(reference, digest, &target, bytes, layers, blobs).await?;
+        }
+        let root = dir.join("root.ext4");
+        std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
+        mode(&root, 0o444).map_err(internal("an image's mode"))?;
+        let meta = ImageMeta {
+            reference: reference.into(),
+            digest: digest.into(),
+            config,
+            root,
+            compressed_bytes: compressed,
+            layers: layers.len(),
+            build_ms: t.elapsed().as_millis() as u64,
+            built_on_host: on_host,
+        };
+        write_atomic(&dir.join("image.json"), &serde_json::to_vec_pretty(&meta).expect("serializes")).map_err(internal("image.json"))?;
+        Ok(meta)
+    }
+
+    /// `target` built in a build VM: an empty ext4 the guest unpacks the
+    /// layers into, each streamed to it (its build mode). Every image not
+    /// on the release's list builds here.
+    async fn build_in_vm(&self, reference: &str, digest: &str, target: &Path, bytes: u64, layers: &[sandcastle_rootfs::Descriptor], blobs: &[PathBuf]) -> Result<(), ApiError> {
+        sandcastle_rootfs::ext4::make(target, bytes, false, None).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let target = target.to_path_buf();
         let name = format!("build:{}", &digest.trim_start_matches("sha256:")[..12]);
         let res = Resources { vcpus: BUILD_VCPUS, cpu_milli: BUILD_VCPUS as u32 * 1000, memory_mib: BUILD_MEMORY_MIB, disk_mb: 0 };
         let slot = self.reserve(&name, &res)?;
@@ -658,21 +716,7 @@ impl Engine {
         }
         .await;
         self.release(&name, slot, &res);
-        result?;
-        let root = dir.join("root.ext4");
-        std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
-        mode(&root, 0o444).map_err(internal("an image's mode"))?;
-        let meta = ImageMeta {
-            reference: reference.into(),
-            digest: digest.into(),
-            config,
-            root,
-            compressed_bytes: compressed,
-            layers: layers.len(),
-            build_ms: t.elapsed().as_millis() as u64,
-        };
-        write_atomic(&dir.join("image.json"), &serde_json::to_vec_pretty(&meta).expect("serializes")).map_err(internal("image.json"))?;
-        Ok(meta)
+        result
     }
 
     // ---- slots, run directories, launching ----
