@@ -44,6 +44,11 @@ pub struct EngineConfig {
     /// default; Arch's is `/usr/lib`.
     #[serde(default = "debian_libs")]
     pub system_libs: Vec<PathBuf>,
+    /// A box's release images (trust.rs): a file, root's alone, naming the
+    /// images whose root disk the engine builds on this host rather than
+    /// in a build VM. Unset, every image builds in a VM.
+    #[serde(default)]
+    pub trusted_images: Option<PathBuf>,
     /// The node's front door: its own names, and the address serving each
     /// port of theirs, which a VM reaches though the guard refuses the
     /// node's own and private addresses (`sandcastle_egress::rules::FrontDoor`).
@@ -85,6 +90,11 @@ impl EngineConfig {
         for (name, p) in [("state_dir", &self.state_dir), ("lib_dir", &self.lib_dir), ("runner", &self.runner), ("guest", &self.guest)] {
             if !absolute(p) || p == Path::new("/") {
                 return Err(ConfigError(format!("{name}: an absolute, normal path")));
+            }
+        }
+        if let Some(p) = &self.trusted_images {
+            if !absolute(p) || p == Path::new("/") {
+                return Err(ConfigError("trusted_images: an absolute, normal path".into()));
             }
         }
         if self.vms_max == 0 || self.vms_max > VMS_MAX {
@@ -192,8 +202,22 @@ pub(crate) mod tests {
             pull: true,
             seccomp: sandcastle_vm::jail::SeccompMode::Enforce,
             system_libs: debian_libs(),
+            trusted_images: None,
             front_door: None,
         }
+    }
+
+    /// Goal: a release's list of images is a file the engine names by an
+    /// absolute path, never a relative one a working directory would move.
+    #[test]
+    fn trusted_images_is_an_absolute_path() {
+        let mut c = config();
+        c.trusted_images = Some("/etc/sandcastle/release-images.json".into());
+        c.validate().unwrap();
+        c.trusted_images = Some("release-images.json".into());
+        assert!(c.validate().is_err());
+        c.trusted_images = Some("/".into());
+        assert!(c.validate().is_err());
     }
 
     #[test]
