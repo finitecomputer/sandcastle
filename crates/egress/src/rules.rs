@@ -9,7 +9,8 @@
 //! local stack's), are sandcastle's own, beyond Cloudflare's. Whatever
 //! the rules say, a private address and the node's own are refused unless
 //! a range allows them by name, or the node's front door serves the name
-//! (`FrontDoor`, the operator's, also sandcastle's own).
+//! (`FrontDoor`, the operator's, also sandcastle's own); and nothing
+//! reaches a tunnel's port directly (`TUNNEL_PORTS`).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,6 +29,17 @@ pub const HOST_BYTES_MAX: usize = 253;
 pub const PLACEHOLDERS_MAX: usize = 16;
 pub const PLACEHOLDER_BYTES_MIN: usize = 8;
 pub const VALUE_BYTES_MAX: usize = 8 * 1024;
+/// Ports a guest never reaches on the internet, whatever the rules say:
+/// cloudflared's edge (TCP for http2, UDP for QUIC; Cloudflare's "tunnel
+/// with firewall" page), the only port its tunnels use. A tunnel from a
+/// guest would put what it serves on the internet, beside everything the
+/// guest holds; Fragment shares an app as a fragment instead (its
+/// FIN-980). Ngrok and the like run over 443 and 22, which no port rule
+/// can single out. A guest sends no UDP but to the engine's resolver (the
+/// vm crate's `nft_ruleset`), so this TCP floor in `Compiled::addr` is the
+/// whole of it. An intercept on such a port is the platform's own and
+/// stays.
+pub const TUNNEL_PORTS: [u16; 1] = [7844];
 /// A front door's names and ports.
 pub const FRONT_DOOR_HOSTS_MAX: usize = 16;
 pub const FRONT_DOOR_PORTS_MAX: usize = 8;
@@ -467,8 +479,16 @@ impl Compiled {
     }
 
     /// What a connection to `ip:port` (for `host`, when the guest looked
-    /// it up) may do. The node's own addresses are never reached.
+    /// it up) may do. The node's own addresses are never reached, and no
+    /// tunnel's port is reached on the internet (`TUNNEL_PORTS`).
     pub fn addr(&self, ip: IpAddr, port: u16, host: Option<&str>) -> AddrDecision {
+        match self.by_rules(ip, port, host) {
+            AddrDecision::Splice if TUNNEL_PORTS.contains(&port) => AddrDecision::Refuse("a tunnel's port"),
+            d => d,
+        }
+    }
+
+    fn by_rules(&self, ip: IpAddr, port: u16, host: Option<&str>) -> AddrDecision {
         if let Some(h) = host {
             // A connection by name went to the name's fake address; the
             // real one is checked when the proxy resolves it (`reachable`).
@@ -801,6 +821,29 @@ mod tests {
         assert_eq!(off.addr(ip("93.184.215.14"), 443, Some("api.example.net")), AddrDecision::Splice);
         assert_eq!(off.addr(ip("10.9.1.1"), 5432, None), AddrDecision::Splice, "a range allows a private address by name");
         assert_eq!(off.addr(ip("10.8.1.1"), 5432, None), AddrDecision::Refuse("not a public address"));
+    }
+
+    // Goal (fragment's FIN-980): a guest never reaches cloudflared's edge,
+    // by its name or by an address, with the internet on or a rule that
+    // allows it, while the ports beside it and 443 to the same hosts still
+    // go; an intercept on the port (the platform's own) still catches.
+    #[test]
+    fn a_tunnels_port_is_never_reached() {
+        let edge = ip("198.41.192.7");
+        let fake = ip("198.18.0.9");
+        let on = Policy { internet: true, ..Policy::default() }.compile(&[]).unwrap();
+        let allowed = Policy { internet: false, allow: vec!["198.41.192.0/20".into(), "*.argotunnel.com".into()], ..Policy::default() }.compile(&[]).unwrap();
+        for (rules, c) in [("the internet on", &on), ("an allow rule", &allowed)] {
+            assert_eq!(c.addr(edge, 7844, None), AddrDecision::Refuse("a tunnel's port"), "by address, {rules}");
+            assert_eq!(c.addr(fake, 7844, Some("region1.v2.argotunnel.com")), AddrDecision::Refuse("a tunnel's port"), "by name, {rules}");
+            for port in [443, 7843, 7845] {
+                assert_eq!(c.addr(edge, port, None), AddrDecision::Splice, "{port} by address, {rules}");
+                assert_eq!(c.addr(fake, port, Some("region1.v2.argotunnel.com")), AddrDecision::Splice, "{port} by name, {rules}");
+            }
+        }
+        let caught = Policy { internet: true, intercept: vec![Intercept::https("h2.cftunnel.com:7844", Action::Handler)], ..Policy::default() }.compile(&[]).unwrap();
+        assert_eq!(caught.addr(fake, 7844, Some("h2.cftunnel.com")), AddrDecision::Intercept(0));
+        assert_eq!(caught.addr(fake, 7844, Some("region2.v2.argotunnel.com")), AddrDecision::Refuse("a tunnel's port"));
     }
 
     fn door(hosts: &[&str], ports: &[(u16, &str)]) -> FrontDoor {
