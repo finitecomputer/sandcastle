@@ -121,6 +121,12 @@ fn serve(config: sandcastle_engine::EngineConfig) -> ExitCode {
             let _ = std::fs::set_permissions(s, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         }
         eprintln!("sandcastle-engine: serving on {} and {}", sock.display(), ports_sock.display());
+        // what a guest reaches of the node's own names (docs/node.md, the
+        // box's own apps): an engine too old to know the setting says neither
+        match &c.front_door {
+            Some(door) => eprintln!("sandcastle-engine: front door: {door}"),
+            None => eprintln!("sandcastle-engine: no front door"),
+        }
         let sweeper = engine.clone();
         tokio::spawn(async move {
             // Unbounded by design: hourly, for the engine's life.
