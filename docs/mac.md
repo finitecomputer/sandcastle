@@ -221,8 +221,9 @@ M5 MacBook Air, a guest with 2 vCPUs running the Hermes image:
 The default keeps more of an idle guest: 674 MiB against 604 after a
 reclaim (krun-spike.md, phase 6), or 809 against 766 MiB resident for an
 idle Hermes on a box. If an engine runs with that argument, remove it and
-`sudo systemctl restart sandcastle-engine`; each VM takes the new kernel
-line at its next start.
+`sudo systemctl restart sandcastle-engine`. A restart stops every VM the
+engine runs, so stop what uses them first (on a Fragment box, Fragment).
+Each VM takes the new kernel line at its next start.
 
 `system_libs` is left out: the default for arm64 is Debian's,
 `/usr/lib/aarch64-linux-gnu` and the loader `/usr/lib/ld-linux-aarch64.so.1`.
