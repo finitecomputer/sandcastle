@@ -406,8 +406,9 @@ journalctl -u sandcastle-node -f
   `sudo ls /var/lib/sandcastle/vms` in the VM shows its run directory.
 
 After an update: rebuild, `sudo install` as in step 5, then `sudo
-systemctl restart sandcastle-engine sandcastle-node`. A restarted engine
-adopts the VMs still running.
+systemctl restart sandcastle-engine sandcastle-node`. The VMs run in the
+engine service's own cgroup, so a restart stops every one of them: stop
+what uses them first.
 
 ## On an M1 or M2
 
