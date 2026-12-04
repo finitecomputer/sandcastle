@@ -201,11 +201,28 @@ sudo tee /etc/sandcastle/engine.json >/dev/null <<EOF
   "uid_base": 300000,
   "vms_max": 16,
   "memory_mib_max": 8192,
-  "kernel_args": ["page_reporting.page_reporting_order=0"],
   "pull": true
 }
 EOF
 ```
+
+There is no `kernel_args` here, so the guests keep the kernel's free-page
+reporting, which hands free memory back in 2 MiB blocks. Don't set
+`page_reporting.page_reporting_order=0` on a Mac. It reports every freed
+4 KiB page, and on a Mac the guest runs nested in this VM, so each report
+is a costly exit through both. Chromium frees pages all the time. On an
+M5 MacBook Air, a guest with 2 vCPUs running the Hermes image:
+
+| Free-page reporting | Chromium ready | A page load (`Page.navigate`) |
+|---|---|---|
+| `page_reporting_order=0` | 24 to 110 s | 0.8 to 11.6 s |
+| the kernel's default | 2.0 s | 10 to 350 ms |
+
+The default keeps more of an idle guest: 674 MiB against 604 after a
+reclaim (krun-spike.md, phase 6), or 809 against 766 MiB resident for an
+idle Hermes on a box. If an engine runs with that argument, remove it and
+`sudo systemctl restart sandcastle-engine`; each VM takes the new kernel
+line at its next start.
 
 `system_libs` is left out: the default for arm64 is Debian's,
 `/usr/lib/aarch64-linux-gnu` and the loader `/usr/lib/ld-linux-aarch64.so.1`.
