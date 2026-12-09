@@ -140,6 +140,7 @@ echo "$MKE2FS_SHA256  $MKE2FS" | sha256sum -c --quiet - || { echo "home-build: $
 "$sandcastle/target/release/sandcastle-nitro-spike" initrd --init "$OUT/guest/sandcastle-guest" --mke2fs "$MKE2FS" --out "$OUT/guest.initrd" > /dev/null
 for b in nitro-key nitro-home-guest nitro-issuer; do cp "$sandcastle/target/release/$b" "$OUT/bin/"; done
 cp "$sandcastle/target/release/nitro-home" "$OUT/nitro-home"
+cp "$sandcastle/target/release/nitro-home-door" "$OUT/nitro-home-door"
 
 say "celld $CELLD_SHA"
 if kept celld "$CELLD_SHA" "$OUT/bin/celld"; then say "celld: kept"; else
@@ -199,7 +200,7 @@ def sha(p):
 files = {}
 for name in sorted(os.listdir(os.path.join(out, "bin"))):
     files["bin/" + name] = sha(os.path.join(out, "bin", name))
-for name in ("Image", "guest.initrd", "nitro-home", "guest/sandcastle-guest"):
+for name in ("Image", "guest.initrd", "nitro-home", "nitro-home-door", "guest/sandcastle-guest"):
     files[name] = sha(os.path.join(out, name))
 print(json.dumps({"pins": {"celld": celld, "macrofiche": macrofiche, "fragment": fragment, "sandcastle": sandcastle, "openbao": bao, "caddy": ts, "esbuild": esb, "guest": guest, "bridge": bridge, "mke2fs_sha256": mke2fs, "git": "2.55.0 (macrofiche's xtask engine)"}, "kernel": json.load(open(os.path.join(out, "kernel.json"))), "sha256": files}, indent=1))
 PY

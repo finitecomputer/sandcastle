@@ -1462,6 +1462,7 @@ dependencies = [
  "hex",
  "libc",
  "ring",
+ "sandcastle-egress",
  "sandcastle-nitro-attest",
  "sandcastle-nitro-spike",
  "sandcastle-vm",
@@ -1469,6 +1470,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

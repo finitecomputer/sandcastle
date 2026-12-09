@@ -233,20 +233,19 @@ machine); the parent's build is shared, and a step whose pin and outputs
 are unchanged is kept, so a new parent given another's `out/` builds only
 the sandcastle tree.
 
-**The SNI router.** Several homes cannot each have the parent's 443
-forwarded. `home-router.sh` runs HAProxy there in TCP mode: it reads each
-connection's ClientHello for its server name and passes the connection,
-untouched, to the home that holds the name (its `HOME_PLATFORM`
-exactly, or any name under its `HOME_SUFFIX`), first sending the PROXY
-protocol's header (v2) with the client's address. TLS still ends in the
-home, and Let's Encrypt's TLS-ALPN-01 passes through the same way. The
-home's Caddy reads that header from the parent's address alone
-(`proxy_from`), so the client's address reaches celld as before. A name no
-home holds, or no name, is closed. The router's config is written from the
-homes' running confs at each switch, and HAProxy reloads only when it
-changed (open connections stay on the old process, for up to an hour).
-It logs abnormal connections alone. A parent whose one home takes 443
-forwarded can run no router.
+**The front door.** Several homes cannot each have the parent's 443
+forwarded. `nitro-home-door` (`home-door.sh` installs it; it replaced the
+HAProxy router of 2026-11-22) reads each connection's ClientHello for its
+server name, without taking it, and passes the connection untouched to the
+home that holds the name (its `HOME_PLATFORM` exactly, or any name under
+its `HOME_SUFFIX`), first sending the PROXY protocol's header (v2) with the
+client's address. TLS still ends in the home, and Let's Encrypt's
+TLS-ALPN-01 passes through the same way. The home's Caddy reads that
+header from the parent's address alone (`proxy_from`), so the client's
+address reaches celld as before. A name no home holds, or no name, is
+closed. The door reads the homes' running confs every 30 s and at each
+switch (a reload). It also wakes and sleeps them: "A home asleep", below. A
+parent whose one home takes 443 forwarded runs no door.
 
 **Slots.** The Nitro driver's sandbox slot budget is set in sysfs and a
 reboot puts it back to 4, so `parent-ready.sh` installs `nitro-slots.service`,
@@ -265,6 +264,46 @@ instance role; test homes of 1 overcommitted vCPU and 1.5 GiB each,
 | from the operator's machine | each home answered 200 through its own certificate |
 | one home restarted | it was down 8.0 s; the other nine answered every probe (two a second, none failed, no gap over the probe's) |
 | the parent rebooted | its homes and the router came back by themselves |
+
+## A home asleep
+
+A home that nothing needs is stopped, and started again when something
+does (the private-agents design, milestone 1: "sleep = reboot at worst").
+The parent's front door decides, from what it sees itself:
+
+- **It wakes a home** at a connection to one of its names that the home
+  does not take within 0.3 s: `systemctl start nitro-home@<name>`, the
+  connection held until the home's 443 answers (at most 120 s). The home's
+  Caddy starts last, so a home that answers is serving. It wakes a home
+  too at its next wake entry's minute (below).
+- **It puts a home to sleep** (`systemctl stop`: the launcher's graceful
+  stop, celld's preserve handoff) when all of these hold: no connection
+  open, none for its idle time (`--idle-s`, 15 min by default), none of its
+  computers running by the engine's listing (a computer is the home's when
+  its start's `egressTo` is one of the home's `to_guest` sockets: a home
+  asleep would cut its egress), and no wake entry due within the idle
+  time. Anything it cannot tell (the engine or the bucket not answering)
+  keeps the home awake.
+- **Its next wake** is its first wake entry's minute after now. celld
+  keeps those entries in the home's sealed bucket under
+  `sealed/wake/entries/<minute>/`, their names plain (celld's
+  `docs/services/sealed-bucket.md`: names, sizes and write times stay
+  visible), so the parent lists them itself with its own role, for a home
+  asleep or crashed alike. An entry more than 2 min past is taken as
+  delivered (celld's 1970 inventory seed among them) and neither keeps a
+  home awake nor wakes it; a home put to sleep is not woken again within a
+  minute.
+- **What it says:** a JSON line for each wake (`why`: connection or alarm;
+  `answer_ms`, from the unit's start to the home's 443 answering; then the
+  first byte of the connection that woke it), each sleep (`stop_ms`, the
+  next wake), and anything that failed. No visit is logged. The home's own
+  steps are its unit's lines (`home +<ms>: …`: the clock, the attestation,
+  the secrets, the disk, the door, OpenBao, the bucket, celld, Caddy).
+
+The homes' units are not enabled at boot: the door starts each when
+needed, so a parent's reboot leaves every home asleep until then. The
+parent's role needs `s3:ListBucket` on each home's bucket, under its
+prefix's `sealed/wake/entries/`.
 
 ## A home's size and speed (S9)
 

@@ -4,11 +4,14 @@
 //!
 //! - `sealed`: the bundle of the home's secrets (pure).
 //! - `ask`: the front door's check before it gets a name's certificate.
+//! - `door`: the parent's front door for homes that sleep: routes, wakes,
+//!   sleeps (pure; the `nitro-home-door` binary runs it).
 //! - `files`: the bundle's files on disk, owner-only both ways.
 //! - `launch`, `net` (the parent, Linux): the home's sandbox, its tap and
 //!   NAT, its KMS signer and vsock relays.
 
 pub mod ask;
+pub mod door;
 pub mod files;
 #[cfg(target_os = "linux")]
 pub mod launch;
