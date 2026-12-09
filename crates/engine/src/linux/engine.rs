@@ -213,6 +213,7 @@ impl Vm {
             memory_bytes: None,
             memory_in_use_bytes: None,
             cpu_usage_usec: None,
+            egress_to: r.request.egress_to.clone(),
         }
     }
 }
