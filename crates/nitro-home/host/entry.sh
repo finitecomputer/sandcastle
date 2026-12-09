@@ -188,9 +188,18 @@ AWS_SECRET_ACCESS_KEY=$(cat "$S/aws/secret-access-key")
 install -m 600 "$S/bucket-seal.json" /run/fragment-home/bucket-seal.json
 export CELLD_BUCKET_SEAL=/run/fragment-home/bucket-seal.json
 SEALED=$HOME_BUCKET/sealed
-m0=$(date +%s%N)
-/usr/local/bin/celld seal-bucket migrate --from "$HOME_BUCKET" --to "$SEALED" --region "$HOME_REGION" > $LOG/seal-migrate.log 2>&1 || { tail -c 2000 $LOG/seal-migrate.log; die "the bucket's migration"; }
-say "the bucket sealed in $(ms_since "$m0") ms ($(tail -n 1 $LOG/seal-migrate.log | tr -cd '[:alnum:] ,:.()-' | cut -c1-100))"
+# Once this disk has seen the bucket sealed, a wake skips asking it again
+# (its own clients, DNS, TLS and requests: 1 to 6 s of each wake on
+# nitro-homes-test). The bucket's mark stays the fact; this disk only
+# remembers it saw it, for this bucket, so a new disk asks once.
+if [ "$(cat $STATE/bucket-sealed 2>/dev/null || true)" = "$SEALED" ]; then
+    say "the bucket sealed (this disk saw it)"
+else
+    m0=$(date +%s%N)
+    /usr/local/bin/celld seal-bucket migrate --from "$HOME_BUCKET" --to "$SEALED" --region "$HOME_REGION" > $LOG/seal-migrate.log 2>&1 || { tail -c 2000 $LOG/seal-migrate.log; die "the bucket's migration"; }
+    echo "$SEALED" > $STATE/bucket-sealed
+    say "the bucket sealed in $(ms_since "$m0") ms ($(tail -n 1 $LOG/seal-migrate.log | tr -cd '[:alnum:] ,:.()-' | cut -c1-100))"
+fi
 export AWS_REGION=$HOME_REGION CELLD_BUCKET=$SEALED
 # A home is one node: nothing to balance (CELLD_REBALANCE_INTERVAL_MS=0),
 # and its fleet sample and lease renewals are bucket writes that tell no one
