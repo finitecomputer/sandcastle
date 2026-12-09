@@ -10,3 +10,4 @@ pub mod seal;
 pub mod session;
 pub mod sys;
 pub mod trim;
+pub mod unpack;
