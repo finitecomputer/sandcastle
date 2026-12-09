@@ -58,7 +58,7 @@ simulator, its e2e and CLI) was cut, as fragment decided (its
 |---|---|
 | `crates/wire` | the host's and the guest's protocol over vsock: length-prefixed frames, typed messages, every limit a constant |
 | `crates/vm` | `sandcastle-vm`: one microVM per process; its validated configuration, a pure lifecycle, the libkrun gate (`dlopen`), the runner, its jail, and a client |
-| `crates/guest` | `sandcastle-guest`: the guest's init and agent, one static binary (`x86_64-unknown-linux-musl`) |
+| `crates/guest` | `sandcastle-guest`: the guest's init and agent, one static binary (`<arch>-unknown-linux-musl`) |
 | `crates/rootfs` | OCI images: references, manifests, a registry client with every digest checked on download and again before use, and the ext4 disks a VM boots |
 | `crates/egress` | a VM's egress: Cloudflare's rules (128 entries), fake addresses for names, a resolver, and the node-side proxy that intercepts TLS with the node's CA |
 | `crates/engine` | `sandcastle-engine`: the root service holding the node's VMs, serving Cloudflare's API on a unix socket |
@@ -74,7 +74,7 @@ caller passes `ctx.container`'s options through unchanged
 
 ## Build and test
 
-Rust stable (1.98 tested), on Linux or macOS:
+Rust stable (1.99 tested), on Linux or macOS:
 
 ```sh
 cargo build --workspace
@@ -87,24 +87,44 @@ test needs KVM. The Linux-only pieces (the jail, seccomp, vsock, cgroups,
 the engine's service, the guest, the driver's scenarios) are behind
 `cfg(target_os = "linux")`, so on macOS the workspace builds and tests
 its pure pieces; Linux compiles and tests the rest. CI
-(`.github/workflows/ci.yml`) runs all three on `ubuntu-latest`.
+(`.github/workflows/ci.yml`) runs all three on `ubuntu-latest` and
+`ubuntu-24.04-arm`.
 
 ## Running it on a KVM host
 
 The engine needs:
 
-- Linux x86_64 with `/dev/kvm` and `/dev/vhost-vsock`, `mke2fs`, and
-  `nft`;
-- libkrun `b63baa1895c60d58b731fdebb9180ba266292848` (built with
-  `--features ffi,blk,net`) and libkrunfw
-  `f6a710faaa8cfe3b67a4bcdadb082c2183a914f1` (5.6.2), built into a prefix
-  and loaded from there by path, never installed system-wide;
+- Linux on x86_64 or aarch64 with `/dev/kvm` and `/dev/vhost-vsock`,
+  `mke2fs`, and `nft` (aarch64, as on a Mac's Linux VM with nested
+  virtualization: docs/mac.md). A node runs images of its own
+  architecture (`linux/amd64` or `linux/arm64`);
+- libkrun `c9327bda52ee0c93d803ee12f409fc6b52c52fab` (main, 2.0.0-dev;
+  built with `cargo build --release --locked -p libkrun --features
+  ffi,blk,net`) and libkrunfw `a9320d977080d548bca059ac8883b4acfb13ba61`
+  (v5.6.3, Linux 6.12.115), built into a prefix and loaded from there by
+  path, never installed system-wide. libkrunfw's Makefile downloads its
+  kernel with no checksum, so seed the tarball and check it first (below).
+  Why these (docs/krun-engine.md, Dependencies, 2026-11-11);
 - the guest built static:
-  `cargo build --release -p sandcastle-guest --target x86_64-unknown-linux-musl`;
+  `cargo build --release -p sandcastle-guest --target x86_64-unknown-linux-musl`
+  (`aarch64-unknown-linux-musl` on arm64);
 - root for the engine itself, which jails each VM. It runs as a
   transient unit with a delegated cgroup subtree, for example
   `sudo systemd-run --unit=krun-engine --slice=krun-spike.slice -p Delegate=yes sandcastle-engine serve --config engine.json`;
   its clients (celld, the driver) stay unprivileged and call its socket.
+
+libkrunfw's kernel, seeded and checked before `make` runs: the Makefile
+skips its own download (`curl`, unchecked) when the tarball is there, and
+`sha256sum -c` stops the build on a different one.
+
+```sh
+git clone https://github.com/libkrun/libkrunfw && cd libkrunfw
+git checkout a9320d977080d548bca059ac8883b4acfb13ba61   # v5.6.3
+mkdir -p tarballs
+curl -fL -o tarballs/v5.6.3-6.12.115.tar.gz https://github.com/libkrun/linux/archive/refs/tags/v5.6.3-6.12.115.tar.gz
+echo "62841e8af1a0e6630c12dd2f36d4f2bd352b32715780308bd9c364a8e1fd4ede  tarballs/v5.6.3-6.12.115.tar.gz" | sha256sum -c
+make -j"$(nproc)" && make PREFIX="$PREFIX" install
+```
 
 The driver keeps everything under one root, `KRUN_SPIKE_ROOT` (binaries
 in `bin/`, libkrun in `prefix/lib/`, the engine's state in `e/`), and

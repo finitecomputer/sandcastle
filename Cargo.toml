@@ -3,7 +3,7 @@
 # (docs/krun-spike.md, Dependencies).
 [workspace]
 resolver = "2"
-members = ["crates/wire", "crates/vm", "crates/guest", "crates/rootfs", "crates/egress", "crates/engine", "crates/krun-spike", "crates/nitro-attest", "crates/nitro-key", "crates/nitro-probe", "crates/nitro-spike", "crates/nitro-home"]
+members = ["crates/wire", "crates/vm", "crates/guest", "crates/rootfs", "crates/egress", "crates/engine", "crates/node", "crates/fake-engine", "crates/docker-engine", "crates/docker-relay", "crates/krun-spike", "crates/nitro-attest", "crates/nitro-key", "crates/nitro-probe", "crates/nitro-spike", "crates/nitro-home"]
 
 [workspace.package]
 edition = "2021"
@@ -17,23 +17,30 @@ sandcastle-egress = { path = "crates/egress" }
 sandcastle-engine = { path = "crates/engine" }
 sandcastle-nitro-attest = { path = "crates/nitro-attest" }
 sandcastle-nitro-probe = { path = "crates/nitro-probe" }
+sandcastle-node = { path = "crates/node" }
+sandcastle-fake-engine = { path = "crates/fake-engine" }
+sandcastle-docker-engine = { path = "crates/docker-engine" }
+sandcastle-docker-relay = { path = "crates/docker-relay" }
+sandcastle-guest = { path = "crates/guest" }
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "=0.4.3"
+hmac = "=0.13.0"
 http-body-util = "=0.1.5"
-hyper = { version = "=1.11.0", features = ["http1", "server", "client"] }
-hyper-util = { version = "=0.1.20", features = ["tokio"] }
+hyper = { version = "=1.12.0", features = ["http1", "server", "client"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 # libc for namespaces, dlopen, vsock, and seccomp; the guest's layer
 # decoders, pure Rust so the guest links statically against musl.
-libc = "=0.2.189"
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+libc = "=0.2.191"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 tar = { version = "=0.4.46", default-features = false }
-ruzstd = "=0.9.0"
+ruzstd = "=0.9.1"
 rcgen = "=0.14.10"
 # The Nitro attestation verifier's: ring for SHA-256 and the COSE key,
 # webpki for the certificate chain, both already in the lock through
 # rustls; time for its tests' certificates, already there through rcgen.
 ring = "=0.17.14"
-rustls-pki-types = { version = "=1.15.1", features = ["std"] }
-rustls-webpki = { version = "=0.103.14", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "=1.16.0", features = ["std"] }
+rustls-webpki = { version = "=0.103.16", default-features = false, features = ["ring", "std"] }
 time = "=0.3.55"
 # The Nitro probe's (a guest's init, linked static for musl, so pure Rust):
 # KMS encrypts to an RSA key (RSAES_OAEP_SHA_256, its only recipient
@@ -45,15 +52,19 @@ aes = "=0.8.4"
 base64 = "=0.23.1"
 memchr = "=2.8.3"
 cbc = { version = "=0.1.2", features = ["alloc"] }
-rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
-sha2 = "=0.10.9"
-thiserror = "=2.0.20"
-tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "sync", "signal", "fs"] }
-tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
+serde_json = "=1.0.154"
+sha2 = "=0.11.1"
+# rsa 0.9's OAEP takes a digest 0.10 hash (the Nitro probe's KMS unwrap).
+sha2-oaep = { package = "sha2", version = "=0.10.9" }
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "process", "time", "io-util", "sync", "signal", "fs"] }
+# the node's exec over a WebSocket (docs/node.md)
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 url = "=2.5.8"
-webpki-roots = "=1.0.9"
+webpki-roots = "=1.0.12"
 
 # The seatbelt stays on: a failed assertion takes the whole process down,
 # never one task of it while the rest carries on.
