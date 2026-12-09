@@ -251,6 +251,9 @@ mod door {
 
         /// How many of the home's computers run, by the engine's listing.
         async fn computers(&self, home: &Home) -> Option<usize> {
+            if !home.engine {
+                return Some(0);
+            }
             let ask = async {
                 let mut s = UnixStream::connect(&self.cfg.engine).await.ok()?;
                 s.write_all(b"GET /v1/containers HTTP/1.0\r\nHost: engine\r\n\r\n").await.ok()?;

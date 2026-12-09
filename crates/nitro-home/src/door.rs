@@ -49,6 +49,9 @@ pub struct Home {
     /// The parent's sockets that reach the home (its conf's `to_guest`): a
     /// computer whose start named one of them as its egress is this home's.
     pub egress: Vec<String>,
+    /// Whether it drives computers at all (`HOME_ENGINE=bridge`): one that
+    /// doesn't is never kept awake for them, nor asks an engine.
+    pub engine: bool,
 }
 
 fn host_name(h: &str) -> bool {
@@ -90,7 +93,13 @@ pub fn home(name: &str, conf: &serde_json::Value) -> Result<Home, String> {
         }
     };
     let egress = conf["to_guest"].as_array().into_iter().flatten().filter_map(|r| r["socket"].as_str().map(str::to_string)).collect();
-    Ok(Home { name: name.into(), platform, suffix, guest: SocketAddr::new(guest, 443), wakes, region: env.get("HOME_REGION").map(|r| r.to_string()), egress })
+    let engine = match env.get("HOME_ENGINE").copied() {
+        Some("bridge") => true,
+        // entry.sh's default
+        None | Some("none") => false,
+        Some(other) => return Err(format!("{name}: HOME_ENGINE is none or bridge, not {other:?}")),
+    };
+    Ok(Home { name: name.into(), platform, suffix, guest: SocketAddr::new(guest, 443), wakes, region: env.get("HOME_REGION").map(|r| r.to_string()), egress, engine })
 }
 
 /// Every home under `dir` (`<dir>/<name>/current/home.json`). A name two
@@ -249,7 +258,7 @@ mod tests {
     use super::*;
 
     fn conf(platform: &str, suffix: &str, guest: &str, bucket: Option<&str>) -> serde_json::Value {
-        let mut env = vec![format!("HOME_PLATFORM={platform}"), format!("HOME_SUFFIX={suffix}"), "HOME_REGION=us-east-2".to_string()];
+        let mut env = vec![format!("HOME_PLATFORM={platform}"), format!("HOME_SUFFIX={suffix}"), "HOME_REGION=us-east-2".to_string(), "HOME_ENGINE=bridge".to_string()];
         env.extend(bucket.map(|b| format!("HOME_BUCKET={b}")));
         serde_json::json!({ "guest_addr": guest, "env": env, "to_guest": [{ "port": 5003, "socket": "/run/nitro-home/t1/egress.sock" }] })
     }
@@ -270,6 +279,7 @@ mod tests {
         }
         assert_eq!(homes[0].guest, "10.0.1.2:443".parse().unwrap());
         assert_eq!(homes[0].egress, vec!["/run/nitro-home/t1/egress.sock".to_string()]);
+        assert!(homes[0].engine);
     }
 
     /// Goal: a conf that names no host, a bucket of no prefix, or a name
@@ -280,6 +290,11 @@ mod tests {
         assert!(home("t1", &conf("t1.example.org", "t1.example.org", "nowhere", None)).is_err());
         assert!(home("t1", &conf("t1.example.org", "t1.example.org", "10.0.1.2", Some("s3://bucket"))).is_err());
         assert!(home("T1/../x", &conf("t1.example.org", "t1.example.org", "10.0.1.2", None)).is_err());
+        let mut no_engine = conf("t1.example.org", "t1.example.org", "10.0.1.2", None);
+        no_engine["env"].as_array_mut().unwrap().retain(|e| !e.as_str().unwrap().starts_with("HOME_ENGINE="));
+        assert!(!home("t1", &no_engine).unwrap().engine);
+        no_engine["env"].as_array_mut().unwrap().push("HOME_ENGINE=docker".into());
+        assert!(home("t1", &no_engine).unwrap_err().contains("HOME_ENGINE"));
         let h = home("t1", &conf("t1.example.org", "t1.example.org", "10.0.1.2", Some("s3://b/homes/t1/"))).unwrap();
         assert_eq!(h.wakes, Some(("b".into(), "homes/t1/sealed/wake/entries/".into())));
 

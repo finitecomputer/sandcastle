@@ -84,7 +84,7 @@ SH
 sed -i "s|\$D|$D|g" "$D/bin/systemctl" "$D/bin/aws"
 chmod +x "$D/bin/systemctl" "$D/bin/aws"
 cat > "$D/homes/t1/current/home.json" <<'JSON'
-{"guest_addr": "127.0.0.1", "env": ["HOME_PLATFORM=t1.homes.example.org", "HOME_SUFFIX=t1.homes.example.org", "HOME_REGION=us-east-2", "HOME_BUCKET=s3://b/homes/t1"], "to_guest": [{"port": 5003, "socket": "/run/nitro-home/t1/egress.sock"}]}
+{"guest_addr": "127.0.0.1", "env": ["HOME_PLATFORM=t1.homes.example.org", "HOME_SUFFIX=t1.homes.example.org", "HOME_REGION=us-east-2", "HOME_BUCKET=s3://b/homes/t1", "HOME_ENGINE=bridge"], "to_guest": [{"port": 5003, "socket": "/run/nitro-home/t1/egress.sock"}]}
 JSON
 cat > "$D/scenario.sh" <<SH
 set -u
