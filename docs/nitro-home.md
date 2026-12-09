@@ -278,12 +278,15 @@ The parent's front door decides, from what it sees itself:
   too at its next wake entry's minute (below).
 - **It puts a home to sleep** (`systemctl stop`: the launcher's graceful
   stop, celld's preserve handoff) when all of these hold: no connection
-  open, none for its idle time (`--idle-s`, 15 min by default), none of its
-  computers running by the engine's listing (a computer is the home's when
-  its start's `egressTo` is one of the home's `to_guest` sockets: a home
-  asleep would cut its egress), and no wake entry due within the idle
-  time. Anything it cannot tell (the engine or the bucket not answering)
-  keeps the home awake.
+  open, quiet for its idle time (`--idle-s`, 15 min by default: from the
+  later of its last connection and its unit's start, so a start the door
+  did not make, a deploy's switch, an operator's, the parent's boot, gets
+  the whole idle), none of its computers running by the engine's listing
+  (a computer is the home's when its start's `egressTo` is one of the
+  home's `to_guest` sockets: a home asleep would cut its egress), and no
+  wake entry due within the idle time. Anything it cannot tell (the engine
+  or the bucket not answering, a unit whose start does not read) keeps the
+  home awake.
 - **Its next wake** is its first wake entry's minute after now. celld
   keeps those entries in the home's sealed bucket under
   `sealed/wake/entries/<minute>/`, their names plain (celld's
@@ -304,6 +307,17 @@ The homes' units are not enabled at boot: the door starts each when
 needed, so a parent's reboot leaves every home asleep until then. The
 parent's role needs `s3:ListBucket` on each home's bucket, under its
 prefix's `sealed/wake/entries/`.
+
+Measured on 2026-12-09 on the test parent (m8g.2xlarge), a home of
+1 vCPU and 4 GiB with no engine, woken by a request once the door had put
+it to sleep, 5 wakes: the home answered in 5.4 s (5.0–5.5), the request's
+first byte came at 6.0 s at the door. Its steps (medians): the sandbox up
+0.76 s, the secrets 0.22 s and the disk 0.18 s (a KMS call each),
+OpenBao 1.0 s, celld 2.7 s, Caddy 0.3 s. Before a wake skipped the
+bucket's seal check once the disk had seen it (10 wakes), the home
+answered in 6.1 s (5.6–11.4): that check cost 1.1 s, once 5.8 s. A stop
+takes about 1 s. The first wake after the parent's reboot took 8.6 s, its
+page cache cold.
 
 ## A home's size and speed (S9)
 
