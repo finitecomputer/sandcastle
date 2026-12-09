@@ -183,13 +183,17 @@ home and per parent (`--json` for the whole).
 
 ## Many homes on one parent
 
-A parent holds several homes, each an org's, each its own confidential
-sandbox, disk, key and bucket prefix. One command on the operator's
-machine makes one:
+A parent holds several homes, each a person's or an org's, each its own
+confidential sandbox, disk, key and bucket prefix. One command on the
+operator's machine makes one:
 
-    host/home-create.sh <name> --parent <dir>
+    host/home-create.sh --parent <dir>
 
-It prints `{"home": "https://<name>.<suffix>", "door": "…/__door"}`: the
+It draws the home's name at random (`h` and 11 base32 letters): a home's
+name is in DNS and in its certificate, so in Certificate Transparency's
+public log, and none may say whose home it is. A run that stopped is
+finished with `host/home-create.sh <name> --parent <dir>`, which takes no
+name a run did not begin. It prints `{"home": "https://<name>.<suffix>", "door": "…/__door"}`: the
 door is what a hosted platform's "Add a private agent" asks (fragment's
 `private_home.door`). `<dir>/homes.json`, the operator's, names what the
 parent's homes share (its ssh host, the suffix, the region, the parent's
