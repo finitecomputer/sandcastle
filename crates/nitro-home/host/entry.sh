@@ -107,11 +107,11 @@ say "door: $(grep -o '"created_at_s"' $STATE/door/accounts.json 2>/dev/null | wc
 pids=()
 stop_all() {
     # celld first: its handoff makes the last write durable in the bucket.
-    # With an engine, it is asked to keep its computers running for the
-    # next start of this home, which adopts them (celld's
-    # `containers=keep`); SIGTERM, which reaps them, only if that fails.
+    # Its computers outlive it however it stops (CELLD_KEEP_CONTAINERS
+    # below), and the next start of this home adopts them; SIGTERM only if
+    # the handoff can't be asked for.
     if [ -n "${celld_pid:-}" ]; then
-        if [ "${engine:-none}" != none ] && curl -sf -m 5 -X POST 'http://127.0.0.1:8081/shutdown?handoff=preserve&containers=keep' > /dev/null; then
+        if curl -sf -m 5 -X POST 'http://127.0.0.1:8081/shutdown?handoff=preserve' > /dev/null; then
             say "celld stopping, its computers kept"
         else
             kill -TERM "$celld_pid" 2>/dev/null || true
@@ -212,7 +212,7 @@ if [ "$(cat $STATE/deployed 2>/dev/null || true)" != "$release" ]; then
     echo "$release" > $STATE/deployed
     say "deployed $release in $(ms_since "$d0") ms"
 fi
-CELLD_WATCH=$STATE/celld CELLD_NODE=home CELLD_SECRETS_FILE=$R/celld-secrets.json CELLD_CONTAINER_ENGINE=$engine \
+CELLD_WATCH=$STATE/celld CELLD_NODE=home CELLD_SECRETS_FILE=$R/celld-secrets.json CELLD_CONTAINER_ENGINE=$engine CELLD_KEEP_CONTAINERS=1 \
 CELLD_TRUST_FORWARDED_HEADERS=1 CELLD_DURABILITY=bucket CELLD_SHUTDOWN_TOTAL_MS=40000 \
 CELLD_REBALANCE_INTERVAL_MS=0 CELLD_FLEET_SAMPLE_MS=${HOME_FLEET_SAMPLE_MS:-600000} CELLD_TTL_MS=${HOME_LEASE_TTL_MS:-300000} \
 CELLD_FACET_MAX_BYTES=20971520 CELLD_DYNAMIC_LOCKDOWN=1 CELLD_MAX_CELL_REQUESTS=512 \
