@@ -17,6 +17,9 @@ path = "src/bridge_main.rs"
 sandcastle-wire.workspace = true
 sandcastle-vm.workspace = true
 sandcastle-rootfs.workspace = true
+# a release image's layers applied on the host (linux/direct.rs), by the
+# guest's own code
+sandcastle-guest.workspace = true
 sandcastle-egress.workspace = true
 sandcastle-session.workspace = true
 sandcastle-nitro-attest.workspace = true
@@ -34,3 +37,4 @@ tar.workspace = true
 
 [dev-dependencies]
 sandcastle-nitro-attest = { workspace = true, features = ["testkit"] }
+flate2.workspace = true
