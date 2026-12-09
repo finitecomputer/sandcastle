@@ -222,6 +222,39 @@ pub fn wakes(minutes: &[i64], now_ms: i64, idle: Duration) -> Wakes {
     }
 }
 
+/// A home's unit, as `systemctl show --timestamp=unix -p ActiveState -p
+/// ActiveEnterTimestamp` says it: active or not, and when it last became
+/// active (unix seconds), whoever started it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit {
+    pub active: bool,
+    pub since_s: Option<i64>,
+}
+
+pub fn unit(show: &str) -> Unit {
+    let mut u = Unit { active: false, since_s: None };
+    for line in show.lines() {
+        if let Some(v) = line.strip_prefix("ActiveState=") {
+            u.active = v.trim() == "active";
+        } else if let Some(v) = line.strip_prefix("ActiveEnterTimestamp=@") {
+            u.since_s = v.trim().parse().ok();
+        }
+    }
+    u
+}
+
+/// How long an awake home has been quiet: since its last connection, or
+/// since its start when that came later. A start the door did not make (a
+/// deploy's switch, an operator's, the parent's boot) gets the whole idle,
+/// so a switch's new slot is never put to sleep while it is checked. One
+/// whose start is unknown is not quiet.
+pub fn quiet(since_connection: Duration, now_s: i64, since_s: Option<i64>) -> Duration {
+    match since_s {
+        Some(s) => since_connection.min(Duration::from_secs(now_s.saturating_sub(s).max(0) as u64)),
+        None => Duration::ZERO,
+    }
+}
+
 /// Why an awake home stays awake, or that it may sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -387,5 +420,28 @@ mod tests {
         assert_eq!(computers(listing.as_bytes(), &["unix:/run/nitro-home/t2/egress.sock".into()]), Ok(1));
         assert_eq!(computers(listing.as_bytes(), &[]), Ok(0));
         assert!(computers(b"<html>", &[]).is_err());
+    }
+
+    /// Goal: a unit's state and start read as systemd 252 writes them,
+    /// and anything else reads as asleep with no start.
+    #[test]
+    fn a_unit_reads_as_systemd_says_it() {
+        assert_eq!(unit("ActiveState=active\nActiveEnterTimestamp=@1796839899\n"), Unit { active: true, since_s: Some(1796839899) });
+        assert_eq!(unit("ActiveState=inactive\nActiveEnterTimestamp=\n"), Unit { active: false, since_s: None });
+        assert_eq!(unit("ActiveState=activating\nActiveEnterTimestamp=@1\n"), Unit { active: false, since_s: Some(1) });
+        assert_eq!(unit("ActiveEnterTimestamp=Wed 2026-12-09 18:29:16 UTC\nActiveState=active\n"), Unit { active: true, since_s: None });
+        assert_eq!(unit(""), Unit { active: false, since_s: None });
+    }
+
+    /// Goal: a home started by another (a deploy's switch) is quiet only
+    /// from that start, however long ago its last connection was; one
+    /// whose start is unknown is never quiet.
+    #[test]
+    fn a_start_the_door_did_not_make_gets_the_whole_idle() {
+        let now = 1_796_841_000;
+        assert_eq!(quiet(Duration::from_secs(5000), now, Some(now - 10)), Duration::from_secs(10));
+        assert_eq!(quiet(Duration::from_secs(5), now, Some(now - 1000)), Duration::from_secs(5));
+        assert_eq!(quiet(Duration::from_secs(5000), now, None), Duration::ZERO);
+        assert_eq!(quiet(Duration::from_secs(5000), now, Some(now + 60)), Duration::ZERO);
     }
 }

@@ -10,8 +10,10 @@
 # listing one wake entry 4 minutes ahead and celld's 1970 seed. It checks:
 # a connection wakes the home asleep; the next takes it at once; a name no
 # home holds is closed; the home is put to sleep once idle (60 s) with its
-# next wake at that entry's minute; the entry's minute wakes it. About 5
-# minutes. Prints the door's lines; exits nonzero on any check that fails.
+# next wake at that entry's minute; the entry's minute wakes it; asleep
+# again and started by another (as a deploy's switch does), it is given its
+# whole idle from that start. About 9 minutes. Prints the door's lines;
+# exits nonzero on any check that fails.
 set -euo pipefail
 bin=$(realpath "${1:?the nitro-home-door to test}")
 D=$(mktemp -d /tmp/door-test.XXXXXX)
@@ -72,6 +74,7 @@ alive() { [ -s "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; }
 echo "systemctl $*" >> "$D/run/systemctl.log"
 case "$1" in
   is-active) alive && exit 0 || exit 3 ;;
+  show) if alive; then echo ActiveState=active; echo "ActiveEnterTimestamp=@$(stat -c %Y "$pidf")"; else echo ActiveState=inactive; echo ActiveEnterTimestamp=; fi; exit 0 ;;
   start) alive || { ( sleep 1.5; exec python3 -I "$D/home.py" "$D/run/home.log" ) & echo $! > "$pidf"; }; exit 0 ;;
   stop) if alive; then kill "$(cat "$pidf")"; sleep 0.5; rm -f "$pidf"; fi; exit 0 ;;
 esac
@@ -102,8 +105,15 @@ python3 -I "$D/client.py" t1.homes.example.org 8443 > run/c2
 python3 -I "$D/client.py" evil.example.org 8443 > run/c3 2>&1 || true
 for i in \$(seq 80); do sleep 5; grep -q '"why":"alarm"' run/door.log && break; done
 python3 -I "$D/client.py" x.t1.homes.example.org 8443 > run/c4
+# asleep again, then started by another (a deploy's switch, an operator, the
+# parent's boot): it gets its whole idle from that start
+for i in \$(seq 60); do sleep 5; [ "\$(grep -c '"door":"asleep"' run/door.log)" -ge 2 ] && break; done
+PATH="$D/bin:\$PATH" systemctl start nitro-home@t1
+sleep 50
+if PATH="$D/bin:\$PATH" systemctl is-active nitro-home@t1; then echo awake; else echo asleep; fi > run/outside-50s
+for i in \$(seq 30); do sleep 5; [ "\$(grep -c '"door":"asleep"' run/door.log)" -ge 3 ] && break; done
 SH
-timeout 480 unshare -rn bash "$D/scenario.sh"
+timeout 780 unshare -rn bash "$D/scenario.sh"
 cat "$D/run/door.log"
 fail=0
 check() { if eval "$2"; then echo "ok: $1"; else echo "FAILED: $1"; fail=1; fi; }
@@ -114,4 +124,5 @@ check "the next connection takes it at once" 'grep -q "HOME-OK" "$D/run/c2" && [
 check "a name no home holds is closed" '! grep -q HOME-OK "$D/run/c3"'
 check "idle, it sleeps with its next wake at the entry's minute" 'grep -q "\"door\":\"asleep\".*\"next_wake_ms\":$next" "$D/run/door.log"'
 check "the entry's minute wakes it" 'grep -q "\"why\":\"alarm\"" "$D/run/door.log" && grep -q HOME-OK "$D/run/c4"'
+check "a home another started gets its whole idle from that start" '[ "$(cat "$D/run/outside-50s")" = awake ] && [ "$(grep -c "\"door\":\"asleep\"" "$D/run/door.log")" -ge 3 ]'
 exit $fail

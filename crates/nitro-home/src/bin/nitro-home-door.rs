@@ -86,6 +86,15 @@ mod door {
         tokio::process::Command::new("systemctl").args(args).status().await.is_ok_and(|s| s.success())
     }
 
+    /// The unit's state and start, whoever started it; asleep with no
+    /// start when systemctl does not answer.
+    async fn unit_now(unit: &str) -> d::Unit {
+        match tokio::process::Command::new("systemctl").args(["show", "--timestamp=unix", "-p", "ActiveState", "-p", "ActiveEnterTimestamp", unit]).output().await {
+            Ok(o) if o.status.success() => d::unit(&String::from_utf8_lossy(&o.stdout)),
+            _ => d::Unit { active: false, since_s: None },
+        }
+    }
+
     async fn connect(to: SocketAddr, within: Duration) -> Option<TcpStream> {
         tokio::time::timeout(within, TcpStream::connect(to)).await.ok()?.ok()
     }
@@ -307,8 +316,9 @@ mod door {
                     round.spawn(async move {
                         let live = door.live(&home.name);
                         let unit = format!("nitro-home@{}", home.name);
-                        if systemctl(&["is-active", "--quiet", &unit]).await {
-                            door.maybe_sleep(&home, &live, &unit).await;
+                        let now = unit_now(&unit).await;
+                        if now.active {
+                            door.maybe_sleep(&home, &live, &unit, now.since_s).await;
                         } else {
                             door.maybe_wake(&home, &live).await;
                         }
@@ -319,15 +329,20 @@ mod door {
             }
         }
 
-        async fn maybe_sleep(&self, home: &Home, live: &Live, unit: &str) {
-            let quiet = live.last.lock().expect("never poisoned").elapsed();
+        async fn maybe_sleep(&self, home: &Home, live: &Live, unit: &str, since_s: Option<i64>) {
+            if since_s.is_none() {
+                say(serde_json::json!({"door": "kept awake", "home": home.name, "why": "its start did not read"}));
+                return;
+            }
+            let quiet = |since_s| d::quiet(live.last.lock().expect("never poisoned").elapsed(), now_ms() / 1000, since_s);
             let open = live.open.load(Ordering::SeqCst);
-            if open > 0 || quiet < self.cfg.idle {
+            let quiet_now = quiet(since_s);
+            if open > 0 || quiet_now < self.cfg.idle {
                 return;
             }
             let computers = self.computers(home).await;
             let wakes = self.minutes(home).await.map(|m| d::wakes(&m, now_ms(), self.cfg.idle));
-            if let Decision::Stay(why) = d::decide(open, quiet, self.cfg.idle, computers, wakes) {
+            if let Decision::Stay(why) = d::decide(open, quiet_now, self.cfg.idle, computers, wakes) {
                 // a home kept awake by its own work is no news; one kept
                 // awake because the door could not tell is
                 if computers.is_none() || wakes.is_none() {
@@ -336,8 +351,11 @@ mod door {
                 return;
             }
             let _turn = live.turn.lock().await;
-            if live.open.load(Ordering::SeqCst) > 0 || live.last.lock().expect("never poisoned").elapsed() < self.cfg.idle {
-                return; // a connection came while it was asked
+            // a connection came while it was asked, or another started it
+            // again (a switch's restart is a stop and a start in one round)
+            let again = unit_now(unit).await;
+            if live.open.load(Ordering::SeqCst) > 0 || !again.active || again.since_s != since_s || quiet(again.since_s) < self.cfg.idle {
+                return;
             }
             let t0 = Instant::now();
             let stopped = tokio::time::timeout(STOP_MAX, systemctl(&["stop", unit])).await.unwrap_or(false);
