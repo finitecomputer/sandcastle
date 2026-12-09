@@ -370,6 +370,7 @@ fn start_container(state: &Mutex<State>, name: &str, start: StartRequest) -> Res
         memory_bytes: None,
         memory_in_use_bytes: None,
         cpu_usage_usec: None,
+        egress_to: None,
     };
     let (exit, _) = watch::channel(None);
     let line = format!("start {} (handler {})", info.image, handler.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()));
