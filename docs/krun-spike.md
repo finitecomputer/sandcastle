@@ -635,7 +635,10 @@ The dashboard's basic-auth values are labeled test strings.
   the VMM's own memory, and free pages too scattered to report.
 
   So the engine should reclaim on idle (the node's idle timer calls it
-  before a computer sleeps), and run its guests at reporting order 0.
+  before a computer sleeps). Reporting order 0 returns another 70 MiB,
+  but where the guest runs nested, as on a Mac, it slows the guest many
+  times over, so the Mac guide leaves the kernel's default (mac.md,
+  step 6).
   The kernel arguments are validated: plain `key=value` only, never a
   root or an init.
 

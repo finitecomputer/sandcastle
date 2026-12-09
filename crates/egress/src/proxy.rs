@@ -3,13 +3,16 @@
 //! the rules and the fake range, and for a connection decides: refuse,
 //! splice to the real destination, or intercept (terminate TLS with the
 //! node's CA, then hand each request to the handler or substitute its
-//! placeholders and send it on). It runs outside the VM's jail: the CA's
-//! key and every secret stay where an escape from the VMM cannot reach.
+//! placeholders and send it on). A WebSocket's upgrade goes the same way,
+//! and on a 101 the two connections are joined (`ws`). It runs outside the
+//! VM's jail: the CA's key and every secret stay where an escape from the
+//! VMM cannot reach.
 
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,11 +32,14 @@ use crate::dns;
 use crate::fakeip::{self, FakeIps};
 use crate::rules::{Action, AddrDecision, Compiled, NameDecision};
 use crate::sni::{self, Peek, PEEK_BYTES_MAX};
+use crate::ws;
 
 /// A connection's first bytes, to decide from.
 const PEEK_WAIT: Duration = Duration::from_secs(10);
 /// Decisions kept for the evidence.
 const LOG_MAX: usize = 1024;
+/// A 101's hand-over of both connections, at most.
+const UPGRADE_WAIT: Duration = Duration::from_secs(10);
 
 type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -66,6 +72,19 @@ pub struct Egress {
     container: String,
     upstream: tokio_rustls::TlsConnector,
     log: Mutex<Vec<Decision>>,
+    ws: ws::Limits,
+    /// WebSockets joined now; each holds one of the forwarder's
+    /// `FORWARDS_MAX` connections, which bounds them.
+    websockets: Arc<AtomicUsize>,
+}
+
+/// One WebSocket counted while its join runs.
+struct Joined(Arc<AtomicUsize>);
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A stream whose first bytes were already read to decide.
@@ -100,6 +119,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
     }
 }
 
+/// Whether two host names are one, as DNS compares them.
+fn same_host(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.').eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
 fn text(status: u16, msg: &str) -> Response<Body> {
     let mut r = Response::new(Full::new(Bytes::from(msg.to_string())).map_err(|never| match never {}).boxed());
     *r.status_mut() = hyper::StatusCode::from_u16(status).expect("a valid status");
@@ -124,7 +148,20 @@ impl Egress {
             container,
             upstream: tokio_rustls::TlsConnector::from(Arc::new(config)),
             log: Mutex::new(Vec::new()),
+            ws: ws::Limits::default(),
+            websockets: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Other limits for WebSockets than `ws`'s own (the tests' are short).
+    pub fn with_ws_limits(mut self, limits: ws::Limits) -> Egress {
+        self.ws = limits;
+        self
+    }
+
+    /// WebSockets joined now.
+    pub fn websockets(&self) -> usize {
+        self.websockets.load(Ordering::SeqCst)
     }
 
     fn rules(&self) -> Arc<Compiled> {
@@ -218,16 +255,21 @@ impl Egress {
             AddrDecision::Splice => self.splice(s, ip, port, host).await,
             // An address intercept (`ip:port`, a range, HTTP's `*`) matched
             // no name: the address the guest dialed is the host.
-            AddrDecision::Intercept(i) => self.intercept(s, i, host.unwrap_or_else(|| ip.to_string()), port).await,
+            AddrDecision::Intercept(i) => self.intercept(s, i, host, ip, port).await,
         }
     }
 
-    /// A real address for `host`, public and not the node's.
+    /// A real address for `host`, public and not the node's; or the node's
+    /// front door, where it serves `host` on `port`.
     async fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, ProxyError> {
+        let rules = self.rules();
+        if let Some(door) = rules.front_door(host, port) {
+            return door.map_err(|why| ProxyError::Refused(format!("{host}'s front door: {why}")));
+        }
         let addrs = tokio::net::lookup_host((host, port)).await?;
         addrs
             .into_iter()
-            .find(|a| self.rules().reachable(a.ip(), port))
+            .find(|a| rules.reachable(a.ip(), port))
             .ok_or_else(|| ProxyError::Refused(format!("{host} has no public address")))
     }
 
@@ -242,7 +284,12 @@ impl Egress {
         Ok(())
     }
 
-    async fn intercept(self: Arc<Self>, mut s: UnixStream, i: usize, host: String, port: u16) -> Result<(), ProxyError> {
+    /// An intercepted connection, to the destination the rules checked:
+    /// the name the guest looked up (`host`), or the address it dialed.
+    /// A TLS SNI names the certificate the guest gets, never where its
+    /// requests go: by name, an SNI for another name is refused; by
+    /// address, the requests go to that address.
+    async fn intercept(self: Arc<Self>, mut s: UnixStream, i: usize, host: Option<String>, ip: IpAddr, port: u16) -> Result<(), ProxyError> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         // Bounded by PEEK_BYTES_MAX and PEEK_WAIT.
@@ -260,17 +307,27 @@ impl Egress {
         let stream = Prefixed { prefix: buf, at: 0, inner: s };
         match peeked {
             Peek::Tls(sni) => {
-                let name = sni.unwrap_or_else(|| host.clone());
+                let (name, dialed) = match (host, sni) {
+                    (Some(h), Some(sni)) if !same_host(&h, &sni) => {
+                        self.note(format!("{ip}:{port}"), Some(&h), "Refuse(an SNI for another name than the one looked up)".into());
+                        return Ok(());
+                    }
+                    (Some(h), _) => (h, None),
+                    (None, sni) => (sni.unwrap_or_else(|| ip.to_string()), Some(ip)),
+                };
                 let config = self.ca.server_config(&name).map_err(|e| ProxyError::Refused(e.to_string()))?;
                 let tls = tokio_rustls::TlsAcceptor::from(config).accept(stream).await?;
-                self.serve_http(tls, i, name, true, port).await
+                self.serve_http(tls, i, name, dialed, true, port).await
             }
-            Peek::Http(_) => self.serve_http(stream, i, host, false, port).await,
+            Peek::Http(_) => match host {
+                Some(h) => self.serve_http(stream, i, h, None, false, port).await,
+                None => self.serve_http(stream, i, ip.to_string(), Some(ip), false, port).await,
+            },
             Peek::More | Peek::Other => Ok(()),
         }
     }
 
-    async fn serve_http<S>(self: Arc<Self>, io: S, i: usize, host: String, tls: bool, port: u16) -> Result<(), ProxyError>
+    async fn serve_http<S>(self: Arc<Self>, io: S, i: usize, host: String, dialed: Option<IpAddr>, tls: bool, port: u16) -> Result<(), ProxyError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -278,15 +335,50 @@ impl Egress {
         let service = hyper::service::service_fn(move |req: Request<Incoming>| {
             let me = me.clone();
             let host = host.clone();
-            async move { Ok::<_, Infallible>(me.request(req, i, &host, tls, port).await) }
+            async move { Ok::<_, Infallible>(me.request(req, i, &host, dialed, tls, port).await) }
         });
         hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+            .with_upgrades()
             .await
             .map_err(|e| ProxyError::Refused(e.to_string()))
     }
 
-    async fn request(&self, mut req: Request<Incoming>, i: usize, host: &str, tls: bool, port: u16) -> Response<Body> {
+    async fn request(self: Arc<Self>, mut req: Request<Incoming>, i: usize, host: &str, dialed: Option<IpAddr>, tls: bool, port: u16) -> Response<Body> {
+        // A WebSocket's upgrade is taken before the request goes on.
+        let guest = ws::asks(req.headers()).then(|| hyper::upgrade::on(&mut req));
+        let what = format!("{}://{host}:{port}{}", if tls { "wss" } else { "ws" }, req.uri().path());
+        let resp = self.answer_for(req, i, host, dialed, tls, port).await;
+        self.upgrade(resp, guest, what, host)
+    }
+
+    /// On a 101 for a WebSocket's upgrade, joins the guest's connection to
+    /// the other side's (`ws::join`); a 101 for anything else is refused.
+    fn upgrade(self: Arc<Self>, mut resp: Response<Body>, guest: Option<hyper::upgrade::OnUpgrade>, what: String, host: &str) -> Response<Body> {
+        if resp.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
+            return resp;
+        }
+        let Some(guest) = guest else {
+            self.note(what, Some(host), "Refuse(a 101 for what is not a WebSocket's upgrade)".into());
+            return text(502, "only a WebSocket's upgrade passes an intercept");
+        };
+        let other = hyper::upgrade::on(&mut resp);
+        let host = host.to_string();
+        self.websockets.fetch_add(1, Ordering::SeqCst);
+        let joined = Joined(self.websockets.clone());
+        tokio::spawn(async move {
+            let _joined = joined;
+            let end = match tokio::time::timeout(UPGRADE_WAIT, async { tokio::join!(guest, other) }).await {
+                Ok((Ok(g), Ok(o))) => ws::join(hyper_util::rt::TokioIo::new(g), hyper_util::rt::TokioIo::new(o), self.ws).await.to_string(),
+                Ok((Err(e), _) | (_, Err(e))) => format!("WebSocket not joined: {e}"),
+                Err(_) => format!("WebSocket not joined in {} s", UPGRADE_WAIT.as_secs()),
+            };
+            self.note(what, Some(&host), end);
+        });
+        resp
+    }
+
+    async fn answer_for(&self, mut req: Request<Incoming>, i: usize, host: &str, dialed: Option<IpAddr>, tls: bool, port: u16) -> Response<Body> {
         match self.rules().action(i).clone() {
             Action::Handler => {
                 // Each replaces whatever the guest sent under its name.
@@ -315,7 +407,7 @@ impl Egress {
                         }
                     }
                 }
-                match self.to_upstream(req, host, tls, port).await {
+                match self.to_upstream(req, host, dialed, tls, port).await {
                     Ok(r) => r,
                     Err(e) => text(502, &format!("{host}: {e}")),
                 }
@@ -323,17 +415,25 @@ impl Egress {
         }
     }
 
+    /// The request to the handler; an upgrade's connection is kept for
+    /// whoever takes it from the answer.
     async fn to_handler(&self, req: Request<Incoming>) -> Result<Response<Body>, String> {
         let s = UnixStream::connect(&self.handler).await.map_err(|e| e.to_string())?;
         let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.map_err(|e| e.to_string())?;
-        tokio::spawn(conn);
+        tokio::spawn(conn.with_upgrades());
         let resp = send.send_request(req).await.map_err(|e| e.to_string())?;
         Ok(resp.map(|b| b.boxed()))
     }
 
-    /// The request to the real host, on the port the guest dialed.
-    async fn to_upstream(&self, req: Request<Incoming>, host: &str, tls: bool, port: u16) -> Result<Response<Body>, String> {
-        let addr = self.resolve(host, port).await.map_err(|e| e.to_string())?;
+    /// The request to the real host, on the port the guest dialed: the
+    /// name's (`resolve`), or the address it dialed, as the rules allow it.
+    /// `host` is the name TLS checks there.
+    async fn to_upstream(&self, req: Request<Incoming>, host: &str, dialed: Option<IpAddr>, tls: bool, port: u16) -> Result<Response<Body>, String> {
+        let addr = match dialed {
+            Some(ip) if self.rules().reachable(ip, port) => SocketAddr::new(ip, port),
+            Some(ip) => return Err(format!("{ip} is not a public address")),
+            None => self.resolve(host, port).await.map_err(|e| e.to_string())?,
+        };
         let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
         // A streamed body is many writes, and an upgrade's frames more.
         let _ = tcp.set_nodelay(true);
@@ -341,11 +441,11 @@ impl Egress {
             let name = rustls_pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
             let s = self.upstream.connect(name, tcp).await.map_err(|e| e.to_string())?;
             let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.map_err(|e| e.to_string())?;
-            tokio::spawn(conn);
+            tokio::spawn(conn.with_upgrades());
             send.send_request(req).await.map_err(|e| e.to_string())?
         } else {
             let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await.map_err(|e| e.to_string())?;
-            tokio::spawn(conn);
+            tokio::spawn(conn.with_upgrades());
             send.send_request(req).await.map_err(|e| e.to_string())?
         };
         Ok(resp.map(|b| b.boxed()))
@@ -484,6 +584,207 @@ mod tests {
         let req = Request::get("/").header("host", "anything.example").header("authorization", auth).body(http_body_util::Empty::<Bytes>::new()).unwrap();
         let resp = send.send_request(req).await.unwrap();
         String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    // Goal: a guest that looks a name up and dials it on the port a host
+    // intercept names (a local stack's platform,
+    // `http://<app>.fragment.localhost:8790/`) reaches the handler by that
+    // name, its `Host` as it sent it; on another port, with the internet
+    // off, it reaches nothing. Before, an HTTP host took no port, so no
+    // rule could name it, and the connection went to the name's real host.
+    #[tokio::test]
+    async fn a_name_intercepted_on_its_port_reaches_the_handler() {
+        let dir = std::env::temp_dir().join(format!("sc-egress-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let handler_sock = dir.join("handler.sock");
+        let handler = UnixListener::bind(&handler_sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = handler.accept().await {
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                        let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+                        let said = format!("{} {} {} {}", h("x-sandcastle-scheme"), h("x-sandcastle-host"), h("x-sandcastle-intercept"), h("host"));
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(said))))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
+                });
+            }
+        });
+        let rules = Policy {
+            internet: false,
+            intercept: vec![Intercept::http("*.fragment.localhost", Action::Handler), Intercept::http("*.fragment.localhost:8790", Action::Handler)],
+            ..Policy::default()
+        }
+        .compile(&[])
+        .unwrap();
+        let eg = Arc::new(Egress::new(rules, Arc::new(Ca::generate("t").unwrap()), handler_sock, "c-1".into()));
+        let egress_sock = dir.join("egress.sock");
+        tokio::spawn(eg.clone().serve(UnixListener::bind(&egress_sock).unwrap()));
+        // the guest's resolver asks first, and dials the address it got
+        let a = eg.answer(&query("shelf--e2e.fragment.localhost", dns::TYPE_A)).unwrap();
+        let fake = IpAddr::V4(std::net::Ipv4Addr::new(a[a.len() - 4], a[a.len() - 3], a[a.len() - 2], a[a.len() - 1]));
+        assert!(matches!(fake, IpAddr::V4(v4) if fakeip::in_range(v4)), "{fake}");
+        let dial = |port: u16| {
+            let egress_sock = egress_sock.clone();
+            async move {
+                let mut s = UnixStream::connect(&egress_sock).await.unwrap();
+                s.write_all(&Header { kind: Kind::Tcp, ip: fake, port }.encode()).await.unwrap();
+                let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.ok()?;
+                tokio::spawn(conn);
+                let req = Request::get("/?view=t").header("host", format!("shelf--e2e.fragment.localhost:{port}")).body(http_body_util::Empty::<Bytes>::new()).unwrap();
+                let resp = send.send_request(req).await.ok()?;
+                Some(String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+            }
+        };
+        assert_eq!(dial(8790).await.as_deref(), Some("http shelf--e2e.fragment.localhost 1 shelf--e2e.fragment.localhost:8790"));
+        assert_eq!(dial(80).await.as_deref(), Some("http shelf--e2e.fragment.localhost 0 shelf--e2e.fragment.localhost:80"));
+        assert_eq!(dial(8791).await, None, "another port, the internet off: refused, the connection closed");
+        let d = eg.decisions();
+        assert!(d.iter().any(|d| d.to == format!("{fake}:8791") && d.decision == "Refuse(\"the internet is off\")"), "{d:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A TLS client that trusts only `ca`, over `s`, asking `GET /` of
+    /// `host`; its answer, or nothing when the connection is refused.
+    async fn get_tls(s: UnixStream, ca: &Ca, host: &str) -> Option<String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.cert_der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let name = rustls_pki_types::ServerName::try_from(host.to_string()).unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, s).await.ok()?;
+        let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls)).await.ok()?;
+        tokio::spawn(conn);
+        let req = Request::get("/").header("host", host).body(http_body_util::Empty::<Bytes>::new()).unwrap();
+        let resp = send.send_request(req).await.ok()?;
+        Some(String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+    }
+
+    // Goal: a guest reaches the node's own apps by their names, as it
+    // would a public host on Cloudflare: the connection goes as bytes to
+    // the node's front door on loopback (the node's own address too), its
+    // TLS end to end with the front door's certificate, which a client
+    // trusting only the front door's CA (not the node's egress CA)
+    // accepts. A name the operator did not give is refused at loopback,
+    // and so is the front door dialed by its address. Before, every
+    // connection to the node's apps was refused: their names resolve to
+    // the node's own or a private (tailnet) address.
+    #[tokio::test]
+    async fn the_node_front_door_serves_its_names_with_its_own_tls() {
+        let dir = std::env::temp_dir().join(format!("sc-egress-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = "todo--k2.box.example.org";
+        let box_ca = Ca::generate("the box's own").unwrap();
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(box_ca.server_config(app).unwrap());
+        tokio::spawn(async move {
+            while let Ok((s, _)) = front.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(s).await else { return };
+                    let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                        let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!("the front door for {host}")))))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(tls), svc).await;
+                });
+            }
+        });
+        let door = crate::rules::FrontDoor { hosts: vec!["box.example.org".into(), "*.box.example.org".into()], ports: [(443, front_addr)].into() };
+        let rules = Policy { internet: true, ..Policy::default() }.compile(&[front_addr.ip()]).unwrap().with_front_door(Arc::new(door.compile().unwrap()));
+        let eg = Arc::new(Egress::new(rules, Arc::new(Ca::generate("the node's egress").unwrap()), "/nonexistent".into(), "c-1".into()));
+        let egress_sock = dir.join("egress.sock");
+        tokio::spawn(eg.clone().serve(UnixListener::bind(&egress_sock).unwrap()));
+        let lookup = |name: &str| {
+            let a = eg.answer(&query(name, dns::TYPE_A)).unwrap();
+            IpAddr::V4(std::net::Ipv4Addr::new(a[a.len() - 4], a[a.len() - 3], a[a.len() - 2], a[a.len() - 1]))
+        };
+        let dial = |ip: IpAddr, port: u16| {
+            let egress_sock = egress_sock.clone();
+            async move {
+                let mut s = UnixStream::connect(&egress_sock).await.unwrap();
+                s.write_all(&Header { kind: Kind::Tcp, ip, port }.encode()).await.unwrap();
+                s
+            }
+        };
+        let fake = lookup(app);
+        assert_eq!(get_tls(dial(fake, 443).await, &box_ca, app).await.as_deref(), Some("the front door for todo--k2.box.example.org"));
+        // a name the operator did not give, at loopback, on the door's own
+        // port: refused (spliced, the door would answer it)
+        let localhost = lookup("localhost");
+        assert_eq!(get_tls(dial(localhost, front_addr.port()).await, &box_ca, app).await, None);
+        // the front door by its address: the node's own, refused
+        assert_eq!(get_tls(dial(front_addr.ip(), front_addr.port()).await, &box_ca, app).await, None);
+        let d = eg.decisions();
+        assert!(d.iter().any(|d| d.to == format!("{}:{}", front_addr.ip(), front_addr.port()) && d.decision == "Refuse(\"the node's own address\")"), "{d:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in that counts the connections it takes and closes each.
+    async fn counting() -> (SocketAddr, Arc<AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, n) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let counted = n.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        (addr, n)
+    }
+
+    // Goal: a guest's TLS SNI never moves an intercepted request to
+    // another destination than the rules checked. By name, an SNI for
+    // another name (the node's front door) is refused, so the internet
+    // off and the door's own rules hold; by address, the request goes to
+    // the address dialed, its SNI only the name TLS checks there. Before,
+    // the SNI was where a substitute's request went: the guest chose the
+    // host its placeholders' values went to, the front door included.
+    #[tokio::test]
+    async fn an_sni_never_moves_an_intercept_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("sc-egress-sni-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (door_addr, door) = counting().await;
+        let (up_addr, up) = counting().await;
+        let placeholder = Placeholder { placeholder: "SC_PLACEHOLDER_TEST_0002".into(), value: "sk-test-not-a-secret".into() };
+        let substitute = Action::Substitute { placeholders: vec![placeholder] };
+        let rules = Policy {
+            internet: false,
+            allow: vec!["127.0.0.0/8".into()],
+            intercept: vec![Intercept::https("model.example.com", substitute.clone()), Intercept::http(&up_addr.to_string(), substitute)],
+            ..Policy::default()
+        }
+        .compile(&[])
+        .unwrap()
+        .with_front_door(Arc::new(crate::rules::FrontDoor { hosts: vec!["box.example.org".into()], ports: [(443, door_addr)].into() }.compile().unwrap()));
+        let ca = Arc::new(Ca::generate("the node's egress").unwrap());
+        let eg = Arc::new(Egress::new(rules, ca.clone(), "/nonexistent".into(), "c-1".into()));
+        let egress_sock = dir.join("egress.sock");
+        tokio::spawn(eg.clone().serve(UnixListener::bind(&egress_sock).unwrap()));
+        let dial = |ip: IpAddr, port: u16| {
+            let egress_sock = egress_sock.clone();
+            async move {
+                let mut s = UnixStream::connect(&egress_sock).await.unwrap();
+                s.write_all(&Header { kind: Kind::Tcp, ip, port }.encode()).await.unwrap();
+                s
+            }
+        };
+        // by name: the model's address, the door's name in the SNI
+        let a = eg.answer(&query("model.example.com", dns::TYPE_A)).unwrap();
+        let fake = IpAddr::V4(std::net::Ipv4Addr::new(a[a.len() - 4], a[a.len() - 3], a[a.len() - 2], a[a.len() - 1]));
+        assert_eq!(get_tls(dial(fake, 443).await, &ca, "box.example.org").await, None);
+        let d = eg.decisions();
+        assert!(d.iter().any(|d| d.host.as_deref() == Some("model.example.com") && d.decision.contains("an SNI for another name")), "{d:?}");
+        // by address: the door's name in the SNI, the request to the address
+        let said = get_tls(dial(up_addr.ip(), up_addr.port()).await, &ca, "box.example.org").await;
+        assert!(said.as_deref().is_some_and(|s| s.starts_with("box.example.org: ")), "{said:?}");
+        assert_eq!((door.load(Ordering::SeqCst), up.load(Ordering::SeqCst)), (0, 1), "the door never dialed; the address once");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Goal: an address intercept (a range, an `ip:port`) matched by no
