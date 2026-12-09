@@ -1,0 +1,115 @@
+# Binary releases (release/build.sh): for x86_64 and aarch64 Linux, one
+# tarball each with everything the engine needs (the engine set, libkrun,
+# libkrunfw), built natively on its own architecture's runner, and
+# libkrunfw's complete corresponding source beside them. A self-hosted box
+# (fragment's docs/self-host; on Apple silicon a Lima VM, Debian 13)
+# downloads one tarball and SHA256SUMS instead of building sandcastle,
+# libkrun and a kernel itself. ubuntu-24.04's glibc (2.39) is older than
+# Debian 13's (2.41).
+#
+# A pushed `v*` tag builds both and publishes the release: the two
+# tarballs, the source tarball and SHA256SUMS, in one place, so libkrunfw's
+# source always travels with its binary (GPL-2.0, section 3; Paul,
+# 2026-12-02: "honor the license"). A pull request that changes the build
+# runs it in full and keeps the files as artifacts, publishing nothing.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "release/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bc bison flex libelf-dev elfutils python3-pyelftools cpio xz-utils patch
+      - name: Rust, as release/build.sh pins it
+        run: |
+          rust=$(sed -n 's/^RUST_VERSION=//p' release/build.sh)
+          rustup toolchain install "$rust" --profile minimal --target "$(uname -m)-unknown-linux-musl"
+      - name: build
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [ "$GITHUB_REF_TYPE" = tag ] || version=$(git rev-parse --short=12 HEAD)
+          release/build.sh dist "$version"
+      # libkrunfw's source is the same for both: the release takes it from
+      # the x86_64 build alone, not whichever artifact unpacks last
+      - name: one copy of the source
+        if: runner.arch != 'X64'
+        run: rm dist/libkrunfw-*-source.tar.gz dist/libkrunfw-*-source.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      # both architectures' tarballs and the source tarball, each as its
+      # .sha256 says; then one SHA256SUMS
+      - name: check
+        run: |
+          cd dist
+          v=${GITHUB_REF_NAME#v}
+          for a in x86_64 aarch64; do test -s "sandcastle-$v-linux-$a.tar.gz"; done
+          test "$(ls libkrunfw-*-source.tar.gz | wc -l)" = 1
+          sha256sum -c *.sha256
+          cat *.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+          # exactly the three assets, each once
+          test "$(wc -l < SHA256SUMS)" = 3
+          for f in "sandcastle-$v-linux-x86_64.tar.gz" "sandcastle-$v-linux-aarch64.tar.gz" libkrunfw-*-source.tar.gz; do
+            test "$(awk -v f="$f" '$2 == f' SHA256SUMS | wc -l)" = 1
+          done
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          v=${GITHUB_REF_NAME#v}
+          src=$(ls libkrunfw-*-source.tar.gz)
+          cat > notes.md <<NOTES
+          Download the tarball for your machine and SHA256SUMS, then check it:
+          \`sha256sum -c --ignore-missing SHA256SUMS\`.
+          Each tarball holds everything sandcastle's engine needs: \`bin/\`, and
+          \`lib/\` with libkrun and libkrunfw.
+
+          libkrunfw (LGPL-2.1-only) contains a Linux kernel (GPL-2.0-only). Its
+          complete corresponding source is \`$src\`, in this release; each
+          tarball's SOURCE.md says so too, and its licenses/ holds the texts.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" sandcastle-*.tar.gz "$src" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "sandcastle $GITHUB_REF_NAME" --notes-file notes.md
