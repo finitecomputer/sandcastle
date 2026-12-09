@@ -2,11 +2,15 @@
 # A new home, one command on the operator's machine (docs/nitro-home.md,
 # "Many homes on one parent"):
 #
-#   home-create.sh <name> --parent <dir>
+#   home-create.sh --parent <dir>          a new home, its name drawn
+#   home-create.sh <name> --parent <dir>   finishes one a run began
 #
-# The home of an org called <name>, on the parent <dir> describes, served at
-# https://<name>.<suffix>, its fragments at https://<fragment>.<name>.<suffix>.
-# Prints, on its last line, {"home": <its address>, "door": <its door>}: the
+# A home on the parent <dir> describes, served at https://<name>.<suffix>,
+# its fragments at https://<fragment>.<name>.<suffix>. Its name is drawn at
+# random (`h` and 11 base32 letters), never given: a home's name is in DNS
+# and in its certificate, so in Certificate Transparency's public log, and
+# none may say whose home it is. A name given is taken only for a home a
+# run began (its directory, below), to finish it. Prints, on its last line, {"home": <its address>, "door": <its door>}: the
 # door is what a hosted platform's "Add a private agent" asks
 # (`private_home.door`, fragment docs/api.md, "A private agent").
 #
@@ -58,11 +62,30 @@ set -euo pipefail
 umask 077
 here=$(dirname "$(realpath "$0")")
 say() { echo "home-create: $*" >&2; }
-name=${1:?usage: home-create.sh <name> --parent <dir>}
-[ "${2:-}" = "--parent" ] || { say "usage: home-create.sh <name> --parent <dir>"; exit 2; }
-pdir=$(realpath "${3:?--parent <dir>}")
-[[ "$name" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || { say "$name: a name is a DNS label of at most 32 (a-z, 0-9, inner -)"; exit 2; }
+usage="usage: home-create.sh --parent <dir> | home-create.sh <name> --parent <dir> (a home a run began)"
+if [ "${1:-}" = "--parent" ]; then
+    name=
+    pdir=$(realpath "${2:?$usage}")
+else
+    name=${1:?$usage}
+    [ "${2:-}" = "--parent" ] || { say "$usage"; exit 2; }
+    pdir=$(realpath "${3:?$usage}")
+fi
 homes=${NITRO_HOMES:-$HOME/.cache/nitro-real/homes}
+if [ -z "$name" ]; then
+    # 55 random bits: a draw meets a home's name about never; a few draws
+    # bound it
+    for _ in 1 2 3 4; do
+        drawn=h$(head -c 16 /dev/urandom | base32 | tr -d '=' | tr 'A-Z' 'a-z' | head -c 11)
+        [ -e "$homes/$drawn" ] || { name=$drawn; break; }
+    done
+    [ -n "$name" ] || { say "four drawn names were all taken"; exit 1; }
+    mkdir -p "$homes/$name"
+    say "a new home: $name (if this run stops, finish it with: home-create.sh $name --parent $pdir)"
+else
+    [ -d "$homes/$name" ] || { say "$name: no home a run began has that name (a new home's name is drawn: home-create.sh --parent <dir>)"; exit 2; }
+fi
+[[ "$name" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || { say "$name: a name is a DNS label of at most 32 (a-z, 0-9, inner -)"; exit 2; }
 H=$homes/$name
 P=$pdir/homes.json
 [ -s "$P" ] || { say "$P: the parent's homes.json"; exit 2; }
