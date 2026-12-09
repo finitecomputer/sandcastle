@@ -126,6 +126,27 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     Ok(m)
 }
 
+/// An image config's `rootfs.diff_ids`: each layer's digest, uncompressed,
+/// in order. The config's own digest (the image's id, as `docker image
+/// inspect` names it) commits to the layers through these alone.
+pub fn diff_ids(bytes: &[u8]) -> Result<Vec<Digest>, ManifestError> {
+    #[derive(Deserialize)]
+    struct RootFs {
+        #[serde(default)]
+        diff_ids: Vec<Digest>,
+    }
+    #[derive(Deserialize)]
+    struct WithRootFs {
+        rootfs: Option<RootFs>,
+    }
+    let c: WithRootFs = json("config", bytes)?;
+    let ids = c.rootfs.map(|r| r.diff_ids).unwrap_or_default();
+    if ids.len() > LAYERS_MAX {
+        return Err(ManifestError::TooManyLayers(ids.len()));
+    }
+    Ok(ids)
+}
+
 pub fn parse_config(bytes: &[u8], os: &str, arch: &str) -> Result<ImageConfig, ManifestError> {
     let c: ConfigFile = json("config", bytes)?;
     if c.os != os || c.architecture != arch {
