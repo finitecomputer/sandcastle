@@ -298,7 +298,7 @@ pub fn parse(ber: &[u8]) -> Result<Envelope, CmsError> {
 /// Opens an envelope with `key`: the plaintext, or why not.
 pub fn open(key: &RsaPrivateKey, ber: &[u8]) -> Result<Vec<u8>, CmsError> {
     let e = parse(ber)?;
-    let content_key = key.decrypt(Oaep::new::<sha2::Sha256>(), &e.wrapped_key).map_err(|_| CmsError::Unwrap)?;
+    let content_key = key.decrypt(Oaep::new::<sha2_oaep::Sha256>(), &e.wrapped_key).map_err(|_| CmsError::Unwrap)?;
     if content_key.len() != CONTENT_KEY_BYTES {
         return Err(CmsError::Shape("the content key is not AES-256's"));
     }
