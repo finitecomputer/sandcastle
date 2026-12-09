@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sandcastle_egress::ca::Ca;
+use sandcastle_egress::rules::Compiled;
 use sandcastle_egress::{Egress, Policy};
+use sandcastle_rootfs::manifest::{HOST_ARCH, HOST_OS};
 use sandcastle_rootfs::registry::Registry;
 use sandcastle_rootfs::{ImageConfig, Reference};
 use sandcastle_vm::client::Vm as AgentClient;
@@ -33,6 +35,9 @@ const CA_NAME: &str = "sandcastle engine CA";
 const ENDED_MAX: usize = 4096;
 /// How long a destroy waits for the VM to end before forcing it.
 const DESTROY_WAIT: Duration = Duration::from_secs(10);
+/// An exec's process started by the guest's agent, at most: an agent that
+/// takes the connection and never answers is an error, not a wait forever.
+const EXEC_START_WAIT: Duration = Duration::from_secs(10);
 /// A build VM's size.
 const BUILD_MEMORY_MIB: u32 = 1024;
 const BUILD_VCPUS: u8 = 2;
@@ -60,6 +65,10 @@ pub struct ImageMeta {
     pub compressed_bytes: u64,
     pub layers: usize,
     pub build_ms: u64,
+    /// Built on the engine's host, a release image (trust.rs); otherwise
+    /// in a build VM. Absent from an image built before this was said.
+    #[serde(default)]
+    pub built_on_host: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +142,8 @@ impl Vm {
             exit: None,
             started_at_ms: r.started_at_ms,
             memory_bytes: None,
+            memory_in_use_bytes: None,
+            cpu_usage_usec: None,
         }
     }
 }
@@ -162,6 +173,7 @@ pub struct Engine {
     cgroups: Subtree,
     ca: Arc<Ca>,
     node_addrs: Vec<IpAddr>,
+    door: Arc<sandcastle_egress::rules::Door>,
     boot_disk: PathBuf,
     inner: Mutex<Inner>,
     builds: tokio::sync::Mutex<()>,
@@ -231,6 +243,13 @@ impl Engine {
         for d in [c.state_dir.clone(), c.vms(), c.images(), c.blobs(), c.boot(), c.snapshots(), c.data(), c.ca(), c.tmp()] {
             std::fs::create_dir_all(&d).map_err(internal("making the state directories"))?;
         }
+        // A host build an engine that ended mid-way left (direct.rs): its
+        // directory, nothing published from it.
+        for e in std::fs::read_dir(c.tmp()).map_err(internal("reading tmp/"))?.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with("host-build-")) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
         // Only root and the engine's clients traverse to a VM's sockets.
         for d in [c.state_dir.clone(), c.vms()] {
             chown(&d, 0, c.client_gid).map_err(internal("owning the state directory"))?;
@@ -250,6 +269,7 @@ impl Engine {
                 }
             }
         };
+        let (system_libs, system_files) = c.system_mounts().map_err(|e| ApiError::Internal(e.to_string()))?;
         let settings = sandcastle_vm::jail::Settings {
             state_root: c.state_dir.clone(),
             lib_dir: c.lib_dir.clone(),
@@ -259,7 +279,8 @@ impl Engine {
             kvm_gid: kvm_gid().ok_or_else(|| ApiError::Internal("no kvm group".into()))?,
             owner_uid: c.client_uid,
             owner_gid: c.client_gid,
-            system_libs: c.system_libs.clone(),
+            system_libs,
+            system_files,
             links: sandcastle_vm::jail::host_links(Path::new("/")).map_err(|e| ApiError::Internal(e.to_string()))?,
             seccomp: c.seccomp,
         };
@@ -275,12 +296,14 @@ impl Engine {
             std::fs::rename(&part, &boot_disk).map_err(internal("publishing the boot disk"))?;
         }
         let refs = std::fs::read(c.images().join("refs.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let door = Arc::new(c.door().map_err(|e| ApiError::Internal(e.to_string()))?);
         let engine = Engine {
             inner: Mutex::new(Inner { slots: Slots::new(c.vms_max), vms: HashMap::new(), ended: BTreeMap::new(), memory_mib: 0, refs }),
             config,
             cgroups,
             ca: Arc::new(ca),
             node_addrs,
+            door,
             boot_disk,
             builds: tokio::sync::Mutex::new(()),
             sockets: super::ports::NetnsSockets::start().map_err(internal("the sockets thread"))?,
@@ -291,6 +314,14 @@ impl Engine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// A start's egress rules, on this node: its addresses refused, its
+    /// front door reached.
+    fn rules(&self, req: &StartRequest) -> Result<Compiled, ApiError> {
+        let policy = Policy { internet: req.enable_internet, allow: req.allow.clone(), deny: req.deny.clone(), intercept: req.intercepts.clone() };
+        let rules = policy.compile(&self.node_addrs).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        Ok(rules.with_front_door(self.door.clone()))
     }
 
     fn get(&self, name: &str) -> Result<Arc<Vm>, ApiError> {
@@ -363,6 +394,8 @@ impl Engine {
     fn info_of(&self, vm: &Vm) -> Info {
         let mut i = vm.info();
         i.memory_bytes = self.cgroups.memory_current(vm.slot);
+        i.memory_in_use_bytes = self.cgroups.memory_in_use(vm.slot);
+        i.cpu_usage_usec = self.cgroups.cpu_usage_usec(vm.slot);
         i
     }
 
@@ -442,11 +475,21 @@ impl Engine {
     }
 
     /// The image `reference` names, from the node if it has it, else
-    /// pulled and built.
+    /// pulled and built. A reference pinned by a digest the node holds
+    /// names that image whatever name it came under: the digest is its
+    /// content's (a pull's, its manifest's; a load's, the OCI manifest of
+    /// its config and layers, `load_in`), so a platform may name a loaded
+    /// image by the digest its load answered, as it names a pushed one.
     pub async fn image(&self, reference: &str) -> Result<ImageMeta, ApiError> {
         let cached = self.inner.lock().expect("never poisoned").refs.get(reference).cloned();
         if let Some(d) = cached {
             if let Ok(m) = self.image_by_digest(&d) {
+                return Ok(m);
+            }
+        }
+        if let Some(d) = pinned_digest(reference) {
+            if let Ok(mut m) = self.image_by_digest(&d) {
+                m.reference = reference.to_string();
                 return Ok(m);
             }
         }
@@ -461,7 +504,7 @@ impl Engine {
         let r = Reference::parse(reference).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let _one_build = self.builds.lock().await;
         let mut reg = Registry::new();
-        let pulled = reg.pull(&r, "linux", "amd64").await.map_err(|e| ApiError::Internal(format!("{reference}: {e}")))?;
+        let pulled = reg.pull(&r, HOST_OS, HOST_ARCH).await.map_err(|e| ApiError::Internal(format!("{reference}: {e}")))?;
         let digest = pulled.manifest_digest.to_string();
         let meta = match self.image_by_digest(&digest) {
             Ok(m) => m,
@@ -470,7 +513,7 @@ impl Engine {
                 for l in &pulled.manifest.layers {
                     blobs.push(reg.blob(&r, l, &self.config.blobs()).await.map_err(|e| ApiError::Internal(format!("{reference}: {e}")))?);
                 }
-                self.build(reference, &digest, pulled.config, &pulled.manifest.layers, &blobs).await?
+                self.build(reference, &digest, pulled.config, &pulled.manifest.config.digest, pulled.diff_ids.as_deref(), &pulled.manifest.layers, &blobs).await?
             }
         };
         let refs = {
@@ -509,13 +552,23 @@ impl Engine {
         if config_bytes.len() as u64 > crate::load::MANIFEST_BYTES_MAX {
             return Err(ApiError::Invalid("the config is too large".into()));
         }
-        let config = sandcastle_rootfs::manifest::parse_config(&config_bytes, "linux", "amd64").map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let config = sandcastle_rootfs::manifest::parse_config(&config_bytes, HOST_OS, HOST_ARCH).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let config_digest = sandcastle_rootfs::Digest::of(&config_bytes);
+        // only a release image's host build needs them: an image whose
+        // config does not say them well formed builds in a VM, as before
+        let diff_ids = sandcastle_rootfs::manifest::diff_ids(&config_bytes).ok();
         let blobs_dir = self.config.blobs().join("sha256");
         std::fs::create_dir_all(&blobs_dir).map_err(internal("the blob store"))?;
-        let mut layers = Vec::new();
-        let mut blobs = Vec::new();
-        for l in &saved.layers {
+        let mut layers: Vec<sandcastle_rootfs::Descriptor> = Vec::new();
+        let mut blobs: Vec<PathBuf> = Vec::new();
+        // a layer named again was hashed and stored at its first naming
+        // (its file moved into the blob store), and is applied again here
+        for (l, first) in saved.layers.iter().zip(crate::load::repeats(&saved.layers)) {
+            if let Some(i) = first {
+                layers.push(layers[i].clone());
+                blobs.push(blobs[i].clone());
+                continue;
+            }
             let p = dir.join(l);
             let (digest, size, head) = tokio::task::spawn_blocking(move || -> std::io::Result<(sandcastle_rootfs::Digest, u64, Vec<u8>)> {
                 let mut f = std::fs::File::open(&p)?;
@@ -562,7 +615,7 @@ impl Engine {
             .unwrap_or_else(|| digest.clone());
         let mut meta = match self.image_by_digest(&digest) {
             Ok(m) => m,
-            Err(_) => self.build(&reference, &digest, config, &layers, &blobs).await?,
+            Err(_) => self.build(&reference, &digest, config, &config_digest, diff_ids.as_deref(), &layers, &blobs).await?,
         };
         // An image built before under another name answers to this one too.
         meta.reference = reference.clone();
@@ -575,11 +628,25 @@ impl Engine {
         Ok(meta)
     }
 
+    /// `image` (its id: the digest of its config, as the engine read it)
+    /// builds on this host if the release's list names it (trust.rs), and
+    /// in a build VM otherwise; the list is read as each build starts.
+    fn builds_on(&self, image: &sandcastle_rootfs::Digest) -> crate::trust::Build {
+        let list = crate::trust::read(self.config.trusted_images.as_deref());
+        if let (Err(e), Some(p)) = (&list, &self.config.trusted_images) {
+            eprintln!("sandcastle-engine: trusted images ({}): {e}; every image builds in a VM", p.display());
+        }
+        crate::trust::build_for(&list, image)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build(
         &self,
         reference: &str,
         digest: &str,
         config: ImageConfig,
+        image: &sandcastle_rootfs::Digest,
+        diff_ids: Option<&[sandcastle_rootfs::Digest]>,
         layers: &[sandcastle_rootfs::Descriptor],
         blobs: &[PathBuf],
     ) -> Result<ImageMeta, ApiError> {
@@ -590,7 +657,71 @@ impl Engine {
         let _ = std::fs::remove_file(&target);
         let compressed: u64 = layers.iter().map(|l| l.size).sum();
         let bytes = (compressed * 4 + (512 << 20)).clamp(1 << 30, sandcastle_rootfs::ext4::DISK_BYTES_MAX);
-        sandcastle_rootfs::ext4::make(&target, bytes, false, None).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let listed = self.builds_on(image) == crate::trust::Build::Host;
+        let root = dir.join("root.ext4");
+        let mut on_host = false;
+        match (listed, diff_ids) {
+            (true, None) => eprintln!("sandcastle-engine: {reference}: a release image ({image}) whose config says no layers' digests: it builds in a VM"),
+            (true, Some(ids)) => {
+                let work = super::direct::private_dir(&self.config.tmp(), "host-build", &state::snapshot_id(&random16().map_err(internal("an id"))?))
+                    .map_err(internal("a build's directory"))?;
+                let (w2, l2, b2, d2, root2) = (work.clone(), layers.to_vec(), blobs.to_vec(), ids.to_vec(), root.clone());
+                // The worker publishes its disk and removes its directory
+                // itself: a request dropped while it runs (the worker runs
+                // on) leaves neither a disk nor a directory behind.
+                let r = tokio::task::spawn_blocking(move || {
+                    let r = super::direct::build(Path::new("/proc/self/exe"), &w2, bytes, &l2, &b2, &d2).and_then(|(disk, applied)| {
+                        std::fs::rename(&disk, &root2)
+                            .and_then(|()| mode(&root2, 0o444))
+                            .map_err(|e| super::direct::HostBuildError::Failed(format!("publishing an image: {e}")))?;
+                        Ok(applied)
+                    });
+                    let _ = std::fs::remove_dir_all(&w2);
+                    r
+                })
+                .await
+                .map_err(|e| ApiError::Internal(e.to_string()))?;
+                match r {
+                    Ok(applied) => {
+                        eprintln!(
+                            "sandcastle-engine: {reference}: a release image ({image}), built on this host: {} entries, {} whiteouts, {} special files, {} xattrs, {} skipped",
+                            applied.entries, applied.whiteouts, applied.specials, applied.xattrs, applied.skipped
+                        );
+                        on_host = true;
+                    }
+                    Err(super::direct::HostBuildError::Ineligible(e)) => {
+                        eprintln!("sandcastle-engine: {reference}: a release image ({image}), but {e}: it builds in a VM");
+                    }
+                    Err(super::direct::HostBuildError::Failed(e)) => return Err(ApiError::Internal(format!("{reference}: {e}"))),
+                }
+            }
+            (false, _) => {}
+        }
+        if !on_host {
+            self.build_in_vm(reference, digest, &target, bytes, layers, blobs).await?;
+            std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
+            mode(&root, 0o444).map_err(internal("an image's mode"))?;
+        }
+        let meta = ImageMeta {
+            reference: reference.into(),
+            digest: digest.into(),
+            config,
+            root,
+            compressed_bytes: compressed,
+            layers: layers.len(),
+            build_ms: t.elapsed().as_millis() as u64,
+            built_on_host: on_host,
+        };
+        write_atomic(&dir.join("image.json"), &serde_json::to_vec_pretty(&meta).expect("serializes")).map_err(internal("image.json"))?;
+        Ok(meta)
+    }
+
+    /// `target` built in a build VM: an empty ext4 the guest unpacks the
+    /// layers into, each streamed to it (its build mode). Every image not
+    /// on the release's list builds here.
+    async fn build_in_vm(&self, reference: &str, digest: &str, target: &Path, bytes: u64, layers: &[sandcastle_rootfs::Descriptor], blobs: &[PathBuf]) -> Result<(), ApiError> {
+        sandcastle_rootfs::ext4::make(target, bytes, false, None).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let target = target.to_path_buf();
         let name = format!("build:{}", &digest.trim_start_matches("sha256:")[..12]);
         let res = Resources { vcpus: BUILD_VCPUS, cpu_milli: BUILD_VCPUS as u32 * 1000, memory_mib: BUILD_MEMORY_MIB, disk_mb: 0 };
         let slot = self.reserve(&name, &res)?;
@@ -633,21 +764,7 @@ impl Engine {
         }
         .await;
         self.release(&name, slot, &res);
-        result?;
-        let root = dir.join("root.ext4");
-        std::fs::rename(&target, &root).map_err(internal("publishing an image"))?;
-        mode(&root, 0o444).map_err(internal("an image's mode"))?;
-        let meta = ImageMeta {
-            reference: reference.into(),
-            digest: digest.into(),
-            config,
-            root,
-            compressed_bytes: compressed,
-            layers: layers.len(),
-            build_ms: t.elapsed().as_millis() as u64,
-        };
-        write_atomic(&dir.join("image.json"), &serde_json::to_vec_pretty(&meta).expect("serializes")).map_err(internal("image.json"))?;
-        Ok(meta)
+        result
     }
 
     // ---- slots, run directories, launching ----
@@ -830,8 +947,7 @@ impl Engine {
         }
 
         // The egress proxy for this VM, on the node, outside its jail.
-        let policy = Policy { internet: req.enable_internet, allow: req.allow.clone(), deny: req.deny.clone(), intercept: req.intercepts.clone() };
-        let rules = policy.compile(&self.node_addrs).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let rules = self.rules(&req)?;
         let handler = req.handler.as_deref().and_then(|h| h.strip_prefix("unix:")).unwrap_or("/nonexistent").into();
         let egress = Arc::new(Egress::new(rules, self.ca.clone(), handler, name.to_string()));
         let sock = run_dir.join(EGRESS_SOCK);
@@ -922,6 +1038,9 @@ impl Engine {
             netns: Mutex::new(None),
         });
         self.inner.lock().expect("never poisoned").vms.insert(name.into(), vm.clone());
+        // Each container's start, ready, and end are a line in the
+        // engine's log: what the node's operator has to go on.
+        eprintln!("sandcastle-engine: {name}: started in slot {slot}");
         let engine = self.clone();
         let supervised = vm.clone();
         tokio::spawn(async move { engine.supervise(supervised, launched, egress_task).await });
@@ -950,6 +1069,7 @@ impl Engine {
                 }
                 Some("ready") => {
                     vm.timings.lock().expect("never poisoned").ready_us = at;
+                    eprintln!("sandcastle-engine: {}: ready in {} ms", vm.name, at / 1000);
                     *vm.phase.lock().expect("never poisoned") = Phase::Running;
                     let res = vm.record.lock().expect("never poisoned").resources;
                     let _ = self.cgroups.throttle(vm.slot, &res);
@@ -972,7 +1092,9 @@ impl Engine {
         if fd >= 0 {
             // SAFETY: a fresh descriptor we own.
             let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd as i32) };
-            if let Ok(afd) = tokio::io::unix::AsyncFd::new(fd) {
+            // SAFETY: `fd` is the OwnedFd above, moved into the AsyncFd,
+            // which holds it open and unchanged until it drops.
+            if let Ok(afd) = unsafe { tokio::io::unix::AsyncFd::register(fd) } {
                 let _ = afd.readable().await;
             }
         }
@@ -993,6 +1115,7 @@ impl Engine {
             i.vms.remove(&vm.name);
             i.note_ended(&vm.name, exit.clone());
         }
+        eprintln!("sandcastle-engine: {}: ended {}", vm.name, serde_json::to_string(&exit).expect("serializes"));
         vm.exit.send_replace(Some(exit));
     }
 
@@ -1060,8 +1183,7 @@ impl Engine {
         }
         let run_dir = self.config.run_dir(rec.slot);
         let req = &rec.request;
-        let policy = Policy { internet: req.enable_internet, allow: req.allow.clone(), deny: req.deny.clone(), intercept: req.intercepts.clone() };
-        let rules = policy.compile(&self.node_addrs).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let rules = self.rules(req)?;
         let handler = req.handler.as_deref().and_then(|h| h.strip_prefix("unix:")).unwrap_or("/nonexistent").into();
         let egress = Arc::new(Egress::new(rules, self.ca.clone(), handler, rec.name.clone()));
         let sock = run_dir.join(EGRESS_SOCK);
@@ -1185,7 +1307,9 @@ impl Engine {
         let opened = self
             .agent(name, move |c| {
                 let mut s = c.exec_with(process, stdin, pty, stdout, stderr)?;
+                s.set_read_timeout(Some(EXEC_START_WAIT))?;
                 let first = s.next_event();
+                s.set_read_timeout(None)?;
                 Ok((s, first))
             })
             .await?;
@@ -1193,7 +1317,10 @@ impl Engine {
             (s, Ok(sandcastle_vm::client::ExecEvent::Started(pid))) => Ok((s, pid)),
             (_, Ok(other)) => Err(ApiError::Internal(format!("exec: {other:?} before the process started"))),
             (_, Err(sandcastle_vm::client::ClientError::Refused(m))) => Err(ApiError::Invalid(format!("exec: {m}"))),
-            (_, Err(e)) => Err(ApiError::Internal(format!("exec: {e}"))),
+            (_, Err(e)) => {
+                eprintln!("sandcastle-engine: {name}: exec: {e}");
+                Err(ApiError::Internal(format!("exec: {e}")))
+            }
         }
     }
 
@@ -1214,8 +1341,7 @@ impl Engine {
         let mut req = record.request.clone();
         req.intercepts = intercepts;
         req.validate()?;
-        let policy = Policy { internet: req.enable_internet, allow: req.allow.clone(), deny: req.deny.clone(), intercept: req.intercepts.clone() };
-        let rules = policy.compile(&self.node_addrs).map_err(|e| ApiError::Invalid(e.to_string()))?;
+        let rules = self.rules(&req)?;
         vm.egress.set_rules(rules);
         record.request = req;
         write_atomic(&self.config.record(vm.slot), &serde_json::to_vec_pretty(&*record).expect("serializes")).map_err(internal("a VM's record"))?;
@@ -1392,4 +1518,26 @@ async fn wait_event(l: &mut Launched, name: &str) -> Result<Value, ApiError> {
     })
     .await
     .map_err(|_| ApiError::Internal(format!("no {name} in time")))?
+}
+
+/// The digest `reference` is pinned by (`<name>@sha256:<64 hex>`), if it is.
+fn pinned_digest(reference: &str) -> Option<String> {
+    Reference::parse(reference).ok()?.digest.map(|d| d.to_string())
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::pinned_digest;
+
+    /// Goal: a reference pinned by a digest names it, however the name
+    /// before it reads; a tag, or no reference at all, names none.
+    #[test]
+    fn a_pinned_reference_names_its_digest() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        assert_eq!(pinned_digest(&format!("docker.io/library/fragment-stub@{d}")), Some(d.clone()));
+        assert_eq!(pinned_digest(&format!("registry.lan:5000/team/hermes@{d}")), Some(d.clone()));
+        assert_eq!(pinned_digest("docker.io/library/fragment-stub:local"), None);
+        assert_eq!(pinned_digest("fragment-stub@sha256:short"), None);
+        assert_eq!(pinned_digest(""), None);
+    }
 }
