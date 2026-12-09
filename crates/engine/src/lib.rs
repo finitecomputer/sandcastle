@@ -12,6 +12,7 @@ pub mod load;
 #[cfg(unix)]
 pub mod ports;
 pub mod state;
+pub mod trust;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
