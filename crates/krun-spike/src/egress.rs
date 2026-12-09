@@ -25,6 +25,9 @@ use crate::node::{start, Ctr, Node};
 use crate::{stats, Error};
 
 pub const CURL: &str = "curlimages/curl:8.22.0";
+/// One of cloudflared's edge addresses (`region1.v2.argotunnel.com`,
+/// 2026-12-02), which its tunnels reach on 7844 alone.
+const TUNNEL_EDGE: &str = "198.41.192.7";
 pub const CA_IN_GUEST: &str = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 pub const MODEL_HOST: &str = "model.example.com";
 const SUBSTITUTED_HOST: &str = "httpbin.org";
@@ -146,6 +149,15 @@ pub fn scenario(layout: &Layout, node: &Node) -> Result<Value, Error> {
     let (private, _) = on.sh("curl -sS -m 5 http://10.0.0.1/; echo rc=$?; curl -sS -m 5 http://169.254.169.254/latest/meta-data/; echo rc=$?")?;
     let (ssh, https) = (std::net::SocketAddr::new(node_ip, 22), std::net::SocketAddr::new(node_ip, 443));
     let (node_refused, _) = on.sh(&format!("curl -sS -m 5 http://{ssh}/; echo rc=$?; curl -sS -m 5 http://{https}/; echo rc=$?"))?;
+    // cloudflared's edge on its tunnel port (the rules' TUNNEL_PORTS), by
+    // address (`--resolve`: no lookup) and by name: closed by the proxy
+    // before any TLS handshake, which `time_appconnect` 0 and curl's 35 say
+    // (a firewall past the node that drops the port would time out, 28,
+    // and pass for the proxy's refusal otherwise); `-k`, as only whether
+    // the handshake completed is asked. Port 443 and the rest still go
+    // (`spliced_with_real_tls`).
+    let edge = "curl -sSk -m 10 -o /dev/null -w ' tls=%{time_appconnect}'";
+    let (tunnel, _) = on.sh(&format!("{edge} --resolve h2.cftunnel.com:7844:{TUNNEL_EDGE} https://h2.cftunnel.com:7844/; echo \" rc=$?\"; {edge} https://region1.v2.argotunnel.com:7844/; echo \" rc=$?\""))?;
     // The handler's round trip on `lite` (Cloudflare's default, 1/16 vCPU:
     // a TLS handshake can spend its 6.25 ms a period and wait out the
     // rest, which `cpu.stat` shows), and on `standard-1` (1/2 vCPU), where
@@ -176,6 +188,7 @@ pub fn scenario(layout: &Layout, node: &Node) -> Result<Value, Error> {
         "spliced_with_real_tls": spliced.trim() == "200",
         "private_refused": private.matches("rc=").count() == 2 && !private.contains("rc=0"),
         "node_refused": !node_refused.contains("rc=0"),
+        "tunnel_port_refused": tunnel.matches("tls=0.000000 rc=35").count() == 2,
         "off_public_name_unresolved": lookup_public_rc != Some(0) || lookup_public.contains("NXDOMAIN") || lookup_public.contains("can't find"),
         "off_intercepted_name_resolved": lookup_model.contains("198.18."),
         "off_handler_answered": handled_off.contains(STAND_IN),
@@ -198,6 +211,7 @@ pub fn scenario(layout: &Layout, node: &Node) -> Result<Value, Error> {
         "substituted": substituted.chars().take(600).collect::<String>(),
         "private": private,
         "node": node_refused,
+        "tunnel": tunnel,
         "off_lookup_public": lookup_public,
         "off_lookup_model": lookup_model,
         "off_direct_ip": direct_ip,
