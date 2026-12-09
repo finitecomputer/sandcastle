@@ -1120,10 +1120,12 @@ mod tests {
         assert!(t0.elapsed() >= Duration::from_millis(400) && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
         assert!(s.held.lock().unwrap().is_empty());
 
-        // Pinned already: at once.
-        let t0 = std::time::Instant::now();
-        rt.block_on(wait_pinned(&s, 0, "c1", "img", wait, look)).unwrap();
-        assert!(t0.elapsed() < look, "{:?}", t0.elapsed());
+        // Pinned already: at once, not a look later. The look is long so
+        // that one waited would show, and a loaded runner's round trip to
+        // the fake engine would not (a 50 ms bound failed on CI's arm64).
+        let (t0, long) = (std::time::Instant::now(), Duration::from_secs(30));
+        rt.block_on(wait_pinned(&s, 0, "c1", "img", long, long)).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
 
         // Never pinned: refused when the wait ends, booting nothing.
         let t0 = std::time::Instant::now();
