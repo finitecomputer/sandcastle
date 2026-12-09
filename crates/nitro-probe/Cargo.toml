@@ -23,4 +23,5 @@ rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha2-oaep.workspace = true
 thiserror.workspace = true
