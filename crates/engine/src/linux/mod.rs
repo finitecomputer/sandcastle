@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod cgroup;
+pub mod direct;
 pub mod engine;
 pub mod exec;
 pub mod files;

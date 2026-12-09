@@ -111,7 +111,7 @@ sandcastle (the engine, runner, node and driver, glibc; the guest,
 static musl):
 
 ```sh
-git clone -b arm64 https://github.com/futurepaul/sandcastle ~/src/sandcastle
+git clone https://github.com/finitecomputer/sandcastle ~/src/sandcastle
 cd ~/src/sandcastle
 cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike
 cargo build --release --locked -p sandcastle-guest --target aarch64-unknown-linux-musl
@@ -201,14 +201,34 @@ sudo tee /etc/sandcastle/engine.json >/dev/null <<EOF
   "uid_base": 300000,
   "vms_max": 16,
   "memory_mib_max": 8192,
-  "kernel_args": ["page_reporting.page_reporting_order=0"],
   "pull": true
 }
 EOF
 ```
 
+There is no `kernel_args` here, so the guests keep the kernel's free-page
+reporting, which hands free memory back in 2 MiB blocks. Don't set
+`page_reporting.page_reporting_order=0` on a Mac. It reports every freed
+4 KiB page, and on a Mac the guest runs nested in this VM, so each report
+is a costly exit through both. Chromium frees pages all the time. On an
+M5 MacBook Air, a guest with 2 vCPUs running the Hermes image:
+
+| Free-page reporting | Chromium ready | A page load (`Page.navigate`) |
+|---|---|---|
+| `page_reporting_order=0` | 24 to 110 s | 0.8 to 11.6 s |
+| the kernel's default | 2.0 s | 10 to 350 ms |
+
+The default keeps more of an idle guest: 674 MiB against 604 after a
+reclaim (krun-spike.md, phase 6), or 809 against 766 MiB resident for an
+idle Hermes on a box. If an engine runs with that argument, remove it and
+`sudo systemctl restart sandcastle-engine`. A restart stops every VM the
+engine runs, so stop what uses them first (on a Fragment box, Fragment).
+Each VM takes the new kernel line at its next start.
+
 `system_libs` is left out: the default for arm64 is Debian's,
 `/usr/lib/aarch64-linux-gnu` and the loader `/usr/lib/ld-linux-aarch64.so.1`.
+A box whose computers open its own apps adds `front_door` (docs/node.md,
+The box's own apps).
 
 `/etc/systemd/system/sandcastle-engine.service`:
 
@@ -251,7 +271,7 @@ export KRUN_SPIKE_ROOT=~/spike
 **Pair it** (experimental; docs/node.md, Pairing): the box must let its
 people bring their own machines (fragment's `FRAGMENT_BYOC=on`;
 docs/self-host-lan.md, step 7), and `sandcastle-node` must have `pair`:
-step 5's binaries, built from the branch `node`, have it (and `arm64`).
+step 5's binaries, built from `main`, have it (and `arm64`).
 The CA is still copied in first (below, "The CA"). Then, in the VM, as
 your user:
 
@@ -386,8 +406,9 @@ journalctl -u sandcastle-node -f
   `sudo ls /var/lib/sandcastle/vms` in the VM shows its run directory.
 
 After an update: rebuild, `sudo install` as in step 5, then `sudo
-systemctl restart sandcastle-engine sandcastle-node`. A restarted engine
-adopts the VMs still running.
+systemctl restart sandcastle-engine sandcastle-node`. The VMs run in the
+engine service's own cgroup, so a restart stops every one of them: stop
+what uses them first.
 
 ## On an M1 or M2
 

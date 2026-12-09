@@ -21,6 +21,7 @@ sandcastle-node = { path = "crates/node" }
 sandcastle-fake-engine = { path = "crates/fake-engine" }
 sandcastle-docker-engine = { path = "crates/docker-engine" }
 sandcastle-docker-relay = { path = "crates/docker-relay" }
+sandcastle-guest = { path = "crates/guest" }
 futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
 hex = "=0.4.3"
 hmac = "=0.13.0"
