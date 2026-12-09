@@ -208,7 +208,17 @@ export AWS_REGION=$HOME_REGION CELLD_BUCKET=$SEALED
 release=$(cat $R/release-id)
 if [ "$(cat $STATE/deployed 2>/dev/null || true)" != "$release" ]; then
     d0=$(date +%s%N)
-    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) > $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy"; }
+    # the Workers the cell's service bindings name (a release of master's
+    # cell has its admin and cleaner Workers' configs beside its own), each
+    # under its own name first, then the cell, whose pointer moves last: as
+    # `celld dev --with` deploys them
+    : > $LOG/deploy.log
+    for w in admin cleaner; do
+        f=$R/cell/wrangler.$w.home.jsonc
+        [ -f $f ] || continue
+        ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $f --named --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy ($w)"; }
+    done
+    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy"; }
     echo "$release" > $STATE/deployed
     say "deployed $release in $(ms_since "$d0") ms"
 fi

@@ -112,8 +112,11 @@ The bundle holds:
 - the fleet bucket's credentials, for an IAM user whose policy names that
   bucket alone, so the parent's role cannot reach it.
 
-`cargo xtask home render` (fragment, `nitro/home-release`) writes what the
-image carries and what the bundle seals, apart. The image carries the
+`cargo xtask home render` (fragment, `nitro/m1-home-render`, a draft until
+a home runs the self-hosted box) writes what the image carries and what
+the bundle seals, apart. Its release holds the cell's config and those of
+the admin and cleaner Workers it binds; the entrypoint deploys those two
+first, each under its own name (`celld deploy --named`), then the cell. The image carries the
 bundle too, sealed (`/opt/fragment-home/sealed.json`): the guest runs the
 image's own start and takes no environment from the parent. Nothing in
 the image is secret in the clear.
