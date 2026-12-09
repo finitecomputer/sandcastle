@@ -27,34 +27,37 @@ SRC=${SRC:-$HOME/home-build/src}
 here=$(dirname "$(realpath "$0")")
 
 # The pins. celld: the fork's selfhost line (fragment's docs/self-host.md)
-# with drafts merged (branch nitro/home-celld): nitro/preloaded-images (a
-# deploy saves no image named by its content key), and lane A's
-# nitro/keep-computers (a restart that asks keeps the computers running),
+# with drafts merged (branch nitro/m1-home-celld): nitro/preloaded-images
+# (a deploy saves no image named by its content key),
 # nitro/preserve-admits-resident (a charge sent during a preserve stop is
-# delivered), nitro/sealed-bucket (the fleet bucket sealed) and
-# nitro/sealed-journal-no-hole (celld#31: a commit whose caller goes away
-# leaves no hole in the sealed journal) and nitro/sealed-adopt-own-writes
-# (celld#32: a write or delete a stop cut short is adopted, not refused);
-# macrofiche: its main; fragment: the tree given (its sha recorded).
-CELLD_REPO=https://github.com/futurepaul/celld
-CELLD_SHA=ee56eafd79a22c696c0626d123a6e54152925b24
-MACROFICHE_REPO=https://github.com/futurepaul/macrofiche
-MACROFICHE_SHA=a18dc98e9e3abbec769344772edd72e933c396d6
-# sandcastle-bridge, the home's half of the container engine's vsock bridge
-# (lane A's, sandcastle's nitro/egress-in-session line: each computer
-# reached over its attested session, its egress through the home), for
-# the image's glibc.
-# The home's guest (its initrd's init): lane A's node line, with no door
-# (nitro/home-no-door: `sandcastle.agent=none` takes no exec, and
-# `sandcastle.start=image` runs the image's own start) and a sealed
-# scratch disk, which it formats with the static mke2fs beside it (lane
-# A's nitro/guest-mke2fs.sh build, pinned by its SHA-256).
-GUEST_REPO=https://github.com/futurepaul/sandcastle
-GUEST_SHA=422d586
+# delivered), nitro/sealed-bucket (the fleet bucket sealed),
+# nitro/sealed-journal-no-hole (a commit whose caller goes away leaves no
+# hole in the sealed journal), nitro/sealed-adopt-own-writes (a write or
+# delete a stop cut short is adopted, not refused),
+# nitro/m1-single-node-cadence (CELLD_FLEET_SAMPLE_MS, which entry.sh sets)
+# and nitro/m1-allow-unconfirmed (no answer waits on the cell's request
+# count). Keeping the computers across a restart is selfhost's own now
+# (CELLD_KEEP_CONTAINERS). macrofiche: its main; fragment: the tree given
+# (its sha recorded).
+CELLD_REPO=https://github.com/finitecomputer/celld
+CELLD_SHA=7a5768baabddf1cc87acb131d2f2fdc1d18c05e4
+MACROFICHE_REPO=https://github.com/finitecomputer/macrofiche
+MACROFICHE_SHA=b4b4cd7dd282a1d843b05d74bdcc9b14281cda9e
+# The home's guest (its initrd's init) and sandcastle-bridge (the home's
+# half of the container engine's vsock bridge, built for the image's
+# glibc): both from the computers' line at the commit the parent's engine
+# runs (nitro/slots-at-boot, on main), so the bridge speaks the engine's
+# attested session and egress. The guest takes no exec there
+# (`sandcastle.agent=none`), runs the image's own start
+# (`sandcastle.start=image`), and formats its sealed scratch disk with the
+# static mke2fs beside it (the computers' nitro/guest-mke2fs.sh build,
+# pinned by its SHA-256).
+GUEST_REPO=https://github.com/finitecomputer/sandcastle
+GUEST_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
 MKE2FS=${MKE2FS:-/opt/sandcastle/lib/nitro-mke2fs}
 MKE2FS_SHA256=6a7492a974ad2312961a0ce9ed831fcded4593d1570f7277c1c55f11b1db4ea2
-BRIDGE_REPO=https://github.com/futurepaul/sandcastle
-BRIDGE_SHA=5cc7537
+BRIDGE_REPO=https://github.com/finitecomputer/sandcastle
+BRIDGE_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
 OPENBAO_VERSION=2.7.2
 # openbao_2.7.2_linux_arm64.tar.gz in the release's checksums.txt, as
 # fragment's crates/devstack/src/openbao_release.rs pins it.

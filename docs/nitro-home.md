@@ -112,8 +112,11 @@ The bundle holds:
 - the fleet bucket's credentials, for an IAM user whose policy names that
   bucket alone, so the parent's role cannot reach it.
 
-`cargo xtask home render` (fragment, `nitro/home-release`) writes what the
-image carries and what the bundle seals, apart. The image carries the
+`cargo xtask home render` (fragment, `nitro/m1-home-render`, a draft until
+a home runs the self-hosted box) writes what the image carries and what
+the bundle seals, apart. Its release holds the cell's config and those of
+the admin and cleaner Workers it binds; the entrypoint deploys those two
+first, each under its own name (`celld deploy --named`), then the cell. The image carries the
 bundle too, sealed (`/opt/fragment-home/sealed.json`): the guest runs the
 image's own start and takes no environment from the parent. Nothing in
 the image is secret in the clear.
@@ -180,13 +183,17 @@ home and per parent (`--json` for the whole).
 
 ## Many homes on one parent
 
-A parent holds several homes, each an org's, each its own confidential
-sandbox, disk, key and bucket prefix. One command on the operator's
-machine makes one:
+A parent holds several homes, each a person's or an org's, each its own
+confidential sandbox, disk, key and bucket prefix. One command on the
+operator's machine makes one:
 
-    host/home-create.sh <name> --parent <dir>
+    host/home-create.sh --parent <dir>
 
-It prints `{"home": "https://<name>.<suffix>", "door": "…/__door"}`: the
+It draws the home's name at random (`h` and 11 base32 letters): a home's
+name is in DNS and in its certificate, so in Certificate Transparency's
+public log, and none may say whose home it is. A run that stopped is
+finished with `host/home-create.sh <name> --parent <dir>`, which takes no
+name a run did not begin. It prints `{"home": "https://<name>.<suffix>", "door": "…/__door"}`: the
 door is what a hosted platform's "Add a private agent" asks (fragment's
 `private_home.door`). `<dir>/homes.json`, the operator's, names what the
 parent's homes share (its ssh host, the suffix, the region, the parent's

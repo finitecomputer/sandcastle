@@ -107,11 +107,11 @@ say "door: $(grep -o '"created_at_s"' $STATE/door/accounts.json 2>/dev/null | wc
 pids=()
 stop_all() {
     # celld first: its handoff makes the last write durable in the bucket.
-    # With an engine, it is asked to keep its computers running for the
-    # next start of this home, which adopts them (celld's
-    # `containers=keep`); SIGTERM, which reaps them, only if that fails.
+    # Its computers outlive it however it stops (CELLD_KEEP_CONTAINERS
+    # below), and the next start of this home adopts them; SIGTERM only if
+    # the handoff can't be asked for.
     if [ -n "${celld_pid:-}" ]; then
-        if [ "${engine:-none}" != none ] && curl -sf -m 5 -X POST 'http://127.0.0.1:8081/shutdown?handoff=preserve&containers=keep' > /dev/null; then
+        if curl -sf -m 5 -X POST 'http://127.0.0.1:8081/shutdown?handoff=preserve' > /dev/null; then
             say "celld stopping, its computers kept"
         else
             kill -TERM "$celld_pid" 2>/dev/null || true
@@ -192,20 +192,39 @@ m0=$(date +%s%N)
 /usr/local/bin/celld seal-bucket migrate --from "$HOME_BUCKET" --to "$SEALED" --region "$HOME_REGION" > $LOG/seal-migrate.log 2>&1 || { tail -c 2000 $LOG/seal-migrate.log; die "the bucket's migration"; }
 say "the bucket sealed in $(ms_since "$m0") ms ($(tail -n 1 $LOG/seal-migrate.log | tr -cd '[:alnum:] ,:.()-' | cut -c1-100))"
 export AWS_REGION=$HOME_REGION CELLD_BUCKET=$SEALED
+# A home is one node: nothing to balance (CELLD_REBALANCE_INTERVAL_MS=0),
+# and its fleet sample and lease renewals are bucket writes that tell no one
+# anything new while it idles. Its fleet is sampled every
+# HOME_FLEET_SAMPLE_MS (default 10 min, celld's own 5 s), and its lease lives
+# HOME_LEASE_TTL_MS (default 5 min, renewed every third of that; celld's own
+# 10 s). A crash costs nothing for it: the next start takes over from its
+# own predecessor at once (proved: back in 14 s either way).
 # the home's size (its launcher conf, none secret): idle cells evicted
-# after HOME_IDLE_EVICT_S, at most HOME_MAX_RESIDENT_CELLS resident (celld's
-# own defaults when unset: none evicted, no cap)
-[ -z "${HOME_IDLE_EVICT_S:-}" ] || export CELLD_IDLE_EVICT_S=$HOME_IDLE_EVICT_S
+# after HOME_IDLE_EVICT_S (default 300 s, so its memory follows its active
+# fragments; `off` keeps every cell it ever touched, celld's own default), at
+# most HOME_MAX_RESIDENT_CELLS resident (no cap when unset)
+[ "${HOME_IDLE_EVICT_S:-300}" = off ] || export CELLD_IDLE_EVICT_S=${HOME_IDLE_EVICT_S:-300}
 [ -z "${HOME_MAX_RESIDENT_CELLS:-}" ] || export CELLD_MAX_RESIDENT_CELLS=$HOME_MAX_RESIDENT_CELLS
 release=$(cat $R/release-id)
 if [ "$(cat $STATE/deployed 2>/dev/null || true)" != "$release" ]; then
     d0=$(date +%s%N)
-    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) > $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy"; }
+    # the Workers the cell's service bindings name (a release of master's
+    # cell has its admin and cleaner Workers' configs beside its own), each
+    # under its own name first, then the cell, whose pointer moves last: as
+    # `celld dev --with` deploys them
+    : > $LOG/deploy.log
+    for w in admin cleaner; do
+        f=$R/cell/wrangler.$w.home.jsonc
+        [ -f $f ] || continue
+        ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $f --named --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy ($w)"; }
+    done
+    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy"; }
     echo "$release" > $STATE/deployed
     say "deployed $release in $(ms_since "$d0") ms"
 fi
-CELLD_WATCH=$STATE/celld CELLD_NODE=home CELLD_SECRETS_FILE=$R/celld-secrets.json CELLD_CONTAINER_ENGINE=$engine \
+CELLD_WATCH=$STATE/celld CELLD_NODE=home CELLD_SECRETS_FILE=$R/celld-secrets.json CELLD_CONTAINER_ENGINE=$engine CELLD_KEEP_CONTAINERS=1 \
 CELLD_TRUST_FORWARDED_HEADERS=1 CELLD_DURABILITY=bucket CELLD_SHUTDOWN_TOTAL_MS=40000 \
+CELLD_REBALANCE_INTERVAL_MS=0 CELLD_FLEET_SAMPLE_MS=${HOME_FLEET_SAMPLE_MS:-600000} CELLD_TTL_MS=${HOME_LEASE_TTL_MS:-300000} \
 CELLD_FACET_MAX_BYTES=20971520 CELLD_DYNAMIC_LOCKDOWN=1 CELLD_MAX_CELL_REQUESTS=512 \
     /usr/local/bin/celld --no-control-plane --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081 --region "$HOME_REGION" \
     > >(tee -a $LOG/celld.log | grep --line-buffered -E " (WARN|ERROR) |listening|panicked|^Error|^Caused by|^ +[0-9]+: ") 2>&1 &
