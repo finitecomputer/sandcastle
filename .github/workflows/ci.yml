@@ -1,7 +1,10 @@
 # The build, clippy with warnings denied, and every test, on Linux, where
-# the cfg(target_os = "linux") pieces compile. No test needs KVM or
+# the cfg(target_os = "linux") pieces compile, on x86_64 and on aarch64
+# (whose seccomp tables and defaults differ). No test needs KVM or
 # libkrun (it is loaded with dlopen at run time), so a hosted runner holds
 # them all; the scenarios that need a KVM node are the driver's, by hand.
+# The host build's tests (engine tests/host_build.rs) are root's (chroot,
+# chown, mknod): their binary, built as the runner's user, run with sudo.
 name: ci
 
 on:
@@ -13,20 +16,28 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo build --workspace --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
+      - name: the host build, as root
+        run: |
+          bin=$(cargo test -p sandcastle-engine --test host_build --no-run --locked --message-format=json | jq -r 'select(.profile.test == true and .target.name == "host_build") | .executable')
+          test -x "$bin"
+          sudo "$bin" --ignored --test-threads=1

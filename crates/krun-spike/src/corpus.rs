@@ -6,6 +6,7 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use sandcastle_rootfs::manifest::{HOST_ARCH, HOST_OS};
 use serde_json::{json, Value};
 
 use crate::launch::ms;
@@ -15,11 +16,11 @@ use crate::Error;
 
 /// Image, the check run in it, and what its output must hold.
 const SHELLS: &[(&str, &str, &str)] = &[
-    ("alpine:3.20", "cat /etc/alpine-release; id -u", "3.20"),
-    ("debian:bookworm-slim", ". /etc/os-release; echo $ID $VERSION_ID; apt-get --version | head -1", "debian 12"),
-    ("ubuntu:24.04", ". /etc/os-release; echo $ID $VERSION_ID; dpkg --version | head -1", "ubuntu 24.04"),
-    ("python:3.12-slim", "python3 -c 'import sys, ssl, sqlite3; print(sys.version_info[:2])'", "(3, 12)"),
-    ("node:22-slim", "node -e 'console.log(process.version)'", "v22."),
+    ("alpine:3.24", "cat /etc/alpine-release; id -u", "3.24"),
+    ("debian:trixie-slim", ". /etc/os-release; echo $ID $VERSION_ID; apt-get --version | head -1", "debian 13"),
+    ("ubuntu:26.04", ". /etc/os-release; echo $ID $VERSION_ID; dpkg --version | head -1", "ubuntu 26.04"),
+    ("python:3.14-slim", "python3 -c 'import sys, ssl, sqlite3; print(sys.version_info[:2])'", "(3, 14)"),
+    ("node:24-slim", "node -e 'console.log(process.version)'", "v24."),
 ];
 
 pub const SANDBOX_ON_NODE: &str = "sandbox-shim-on-node:test";
@@ -52,7 +53,7 @@ pub fn scenario(node: &Node) -> Result<Value, Error> {
     }
 
     // nginx on its own entrypoint, serving its port.
-    let image = "nginx:1.27-alpine";
+    let image = "nginx:1.31-alpine";
     node.block(node.client.pull(image)).map_err(engine_err)?;
     let c = node.start("corpus", &start(image, &[]))?;
     let page = http_get(&c, 80, "/")?;
@@ -72,7 +73,7 @@ pub fn scenario(node: &Node) -> Result<Value, Error> {
     layers.extend(shim);
     let mut inner = base;
     inner["Cmd"] = json!(["sleep", "infinity"]);
-    let config = json!({"architecture": "amd64", "os": "linux", "config": inner, "rootfs": {"type": "layers", "diff_ids": []}});
+    let config = json!({"architecture": HOST_ARCH, "os": HOST_OS, "config": inner, "rootfs": {"type": "layers", "diff_ids": []}});
     let (tar, _) = crate::fidelity::saved(&serde_json::to_vec(&config).expect("serializes"), &layers, image);
     let t = Instant::now();
     node.block(node.client.load(image, tar)).map_err(engine_err)?;
