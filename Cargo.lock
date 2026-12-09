@@ -1029,12 +1029,14 @@ dependencies = [
 name = "sandcastle-engine"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
  "sandcastle-egress",
+ "sandcastle-guest",
  "sandcastle-nitro-attest",
  "sandcastle-rootfs",
  "sandcastle-session",

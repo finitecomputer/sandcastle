@@ -8,17 +8,24 @@
 //! - `hold`: what the VMs' own unit runs (docs/nitro.md, "Restarts"): it
 //!   moves itself into its unit's `keeper/` leaf, so the unit's cgroup can
 //!   hand its controllers to the VMs' cgroups, and waits.
+//! - `unpack <tree> <compression>...`: the engine's own, for a release
+//!   image's host build (linux/direct.rs): as root, chroot into `<tree>`
+//!   and apply each layer, read from descriptors 3, 4, ... (none, gzip or
+//!   zstd), then print what was applied.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: sandcastle-engine serve --config <path> | reset --config <path> --cgroup <dir> [--all] | hold");
+    eprintln!("usage: sandcastle-engine serve --config <path> | reset --config <path> --cgroup <dir> [--all] | hold | unpack <tree> <none|gzip|zstd>...");
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("unpack") {
+        return unpack(&args[1..]);
+    }
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     if args.first().map(String::as_str) == Some("hold") {
         return hold();
@@ -42,6 +49,39 @@ fn main() -> ExitCode {
         },
         _ => usage(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unpack(args: &[String]) -> ExitCode {
+    use sandcastle_engine::linux::direct;
+    let Some((tree, kinds)) = args.split_first() else { return usage() };
+    if kinds.is_empty() || kinds.len() > sandcastle_rootfs::LAYERS_MAX {
+        return usage();
+    }
+    let mut layers = Vec::with_capacity(kinds.len());
+    for (i, k) in kinds.iter().enumerate() {
+        let Some(c) = direct::kind(k) else { return usage() };
+        // SAFETY: the engine placed layer i's file at this descriptor
+        // before exec (direct::build); it is this process's alone.
+        let f = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(direct::layer_fd(i)) };
+        layers.push((f, c));
+    }
+    match direct::unpack_confined(std::path::Path::new(tree), layers) {
+        Ok(a) => {
+            println!("{} {} {} {} {}", a.entries, a.whiteouts, a.skipped, a.specials, a.xattrs);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sandcastle-engine unpack: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unpack(_: &[String]) -> ExitCode {
+    eprintln!("sandcastle-engine: unpack runs on Linux");
+    ExitCode::FAILURE
 }
 
 #[cfg(target_os = "linux")]
@@ -87,6 +127,12 @@ fn serve(config: sandcastle_engine::EngineConfig) -> ExitCode {
             let _ = std::fs::set_permissions(s, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         }
         eprintln!("sandcastle-engine: serving on {} and {}", sock.display(), ports_sock.display());
+        // what a guest reaches of the node's own names (docs/node.md, the
+        // box's own apps): an engine too old to know the setting says neither
+        match &c.front_door {
+            Some(door) => eprintln!("sandcastle-engine: front door: {door}"),
+            None => eprintln!("sandcastle-engine: no front door"),
+        }
         let sweeper = engine.clone();
         tokio::spawn(async move {
             // Unbounded by design: hourly, for the engine's life.
