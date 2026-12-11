@@ -107,13 +107,13 @@ chmod +x /tmp/rustup-init
 . ~/.cargo/env
 ```
 
-sandcastle (the engine, runner, node and driver, glibc; the guest,
-static musl):
+sandcastle (the engine, runner, node, placer and driver, glibc; the
+guest, static musl):
 
 ```sh
 git clone https://github.com/finitecomputer/sandcastle ~/src/sandcastle
 cd ~/src/sandcastle
-cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike
+cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-placer -p sandcastle-krun-spike
 cargo build --release --locked -p sandcastle-guest --target aarch64-unknown-linux-musl
 ```
 
@@ -170,7 +170,7 @@ Install them where the engine loads them, root-owned:
 
 ```sh
 sudo install -d -m 0755 /opt/sandcastle/bin /opt/sandcastle/lib /etc/sandcastle
-sudo install -m 0755 ~/src/sandcastle/target/release/{sandcastle-engine,sandcastle-vm,sandcastle-node,sandcastle-krun-spike} /opt/sandcastle/bin/
+sudo install -m 0755 ~/src/sandcastle/target/release/{sandcastle-engine,sandcastle-vm,sandcastle-node,sandcastle-placer,sandcastle-krun-spike} /opt/sandcastle/bin/
 sudo install -m 0755 ~/src/sandcastle/target/aarch64-unknown-linux-musl/release/sandcastle-guest /opt/sandcastle/bin/
 sudo install -m 0755 ~/src/libkrun/target/release/libkrun.so /opt/sandcastle/lib/libkrun.so
 sudo install -m 0755 "$(find ~/src/libkrunfw -name 'libkrunfw.so.5.*' -type f | head -1)" /opt/sandcastle/lib/libkrunfw.so.5

@@ -228,6 +228,34 @@ signed `UNSIGNED-PAYLOAD` (docs/node.md, Intercepts).
 Taking a machine out of `engines` forgets the containers placed there:
 the platform finds them gone and starts them again.
 
+The placer reads its configuration only when it starts. It runs as
+celld's user, under systemd (`/etc/systemd/system/sandcastle-placer.service`),
+`User=` and `Group=` that user's:
+
+```ini
+[Unit]
+Description=sandcastle placer
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target sandcastle-engine.service
+
+[Service]
+User=<celld's user>
+Group=<celld's group>
+ExecStart=/opt/sandcastle/bin/sandcastle-placer serve --config /etc/sandcastle-placer/placer.json
+RuntimeDirectory=sandcastle-placer
+StateDirectory=sandcastle-placer
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Restart it with celld stopped: celld holds a `wait` on each container
+it runs, and a wait cut by the placer's restart reads to celld as the
+container's end. celld's own restart takes the containers back as they
+are, as it does an engine's.
+
 ## Another machine
 
 On the new machine, its engine (on a Mac, as docs/mac.md, steps 1 to 6;
