@@ -8,7 +8,9 @@
 //!   its first message is the exec's JSON, then each binary message is one
 //!   of the engine's frames (`exec_stream`), both ways;
 //! - `ports/{port}/…` is a guest port, HTTP and WebSocket alike, over the
-//!   socket `ports.sock` hands this node.
+//!   socket `ports.sock` hands this node; or, asked to upgrade to
+//!   `sandcastle-tcp` (`TCP_UPGRADE`), the port's bytes both ways, for a
+//!   platform that dials a port as TCP (celld, through a placer).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -34,6 +36,16 @@ pub const BODY_BYTES_MAX: usize = 1 << 20;
 const EXEC_FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// An exec message: one frame, its header and its payload.
 const EXEC_MESSAGE_BYTES_MAX: usize = exec_stream::HEADER_BYTES + exec_stream::PAYLOAD_BYTES_MAX;
+/// The protocol a guest port's call upgrades to for the port's bytes
+/// themselves: after the node's `101`, the connection is the guest's TCP
+/// connection (or its loopback's, over the agent), both ways, as
+/// `ports.sock` hands it to a client on the engine's own machine. On
+/// `listen` only: the uplink carries WebSockets alone, so a call through
+/// it that asks for this is refused (`UPLINK_HEADER`).
+pub const TCP_UPGRADE: &str = "sandcastle-tcp";
+/// Set by the uplink on every call it hands the router, over whatever the
+/// platform sent: a call that came through the uplink.
+pub const UPLINK_HEADER: &str = "x-sandcastle-uplink";
 
 fn path_of(req: &Request<Incoming>) -> String {
     req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into())
@@ -290,6 +302,9 @@ async fn guest_port(node: Arc<Node>, name: String, port: u16, rest: String, mut 
             Err(e) => return http::error(500, "internal", &e.to_string()),
         },
     };
+    if http::upgrades_to(req.headers(), TCP_UPGRADE) {
+        return tcp(io, req);
+    }
     let (mut send, conn) = match hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io)).await {
         Ok(x) => x,
         Err(e) => return http::error(502, "port", &e.to_string()),
@@ -328,11 +343,38 @@ async fn guest_port(node: Arc<Node>, name: String, port: u16, rest: String, mut 
     resp.map(http::streamed)
 }
 
+/// A guest port's bytes, both ways (`TCP_UPGRADE`): the node answers `101`
+/// once it holds the guest's connection, then joins the two until each
+/// side is done. Refused through the uplink, which would read the bytes as
+/// a WebSocket's.
+fn tcp(guest: Box<dyn Io>, mut req: Request<Incoming>) -> Response<Body> {
+    if req.headers().contains_key(UPLINK_HEADER) {
+        return http::error(400, "invalid", &format!("a guest port as TCP ({TCP_UPGRADE}) is on listen only, not through the uplink"));
+    }
+    let client = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(client) = client.await else { return };
+        let mut client = hyper_util::rt::TokioIo::new(client);
+        let mut guest = guest;
+        // Bounded by the connection's life: either side ends it.
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut guest).await;
+    });
+    let mut r = Response::new(http::full(Bytes::new()));
+    *r.status_mut() = hyper::StatusCode::SWITCHING_PROTOCOLS;
+    r.headers_mut().insert("connection", "Upgrade".parse().expect("a header"));
+    r.headers_mut().insert("upgrade", TCP_UPGRADE.parse().expect("a header"));
+    r
+}
+
 /// Serves the API on `listener` until the process ends.
 pub async fn serve(node: Arc<Node>, listener: tokio::net::TcpListener) {
     // Unbounded by design: one task per connection, for the node's life.
     loop {
         let Ok((s, _)) = listener.accept().await else { continue };
+        // A guest port's bytes (`TCP_UPGRADE`) cross this connection as
+        // they are written: small writes are a terminal's, or a protocol's
+        // turn, which Nagle's algorithm would hold for a delayed ACK.
+        let _ = s.set_nodelay(true);
         let node = node.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {

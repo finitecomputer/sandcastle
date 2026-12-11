@@ -485,6 +485,14 @@ async fn every_call_through_the_uplink() {
     let (h, body) = t.fetch("GET", &p, port_signed(&s, "GET", &p), b"").await.unwrap();
     assert_eq!((h.status, body.len()), (200, n));
     assert!(body.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+    // a guest port as TCP is for `listen` alone: the uplink carries
+    // WebSockets, and its own mark can't be forged away
+    let tp = format!("/v1/containers/{c}/ports/8080");
+    let mut hd = port_signed(&s, "GET", &tp);
+    hd.push(("connection".into(), "upgrade".into()));
+    hd.push(("upgrade".into(), sandcastle_node::server::TCP_UPGRADE.into()));
+    let (h, refused) = t.fetch("GET", &tp, hd, b"").await.unwrap();
+    assert_eq!(h.status, 400, "{}", String::from_utf8_lossy(&refused));
     let upload: Vec<u8> = (0..(2 << 20)).map(|i| (i % 241) as u8).collect();
     let p = format!("/v1/containers/{c}/ports/8080/echo");
     let (h, body) = t.fetch("POST", &p, port_signed(&s, "POST", &p), &upload).await.unwrap();

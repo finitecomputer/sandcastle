@@ -44,8 +44,14 @@ pub const HOP: [&str; 8] = ["connection", "keep-alive", "proxy-connection", "tra
 /// Whether a request asks to become a WebSocket: `connection: upgrade`
 /// and `upgrade: websocket`.
 pub fn websocket(h: &hyper::HeaderMap) -> bool {
+    upgrades_to(h, "websocket")
+}
+
+/// Whether a request asks to become protocol `token`: `connection:
+/// upgrade` and `upgrade: <token>`.
+pub fn upgrades_to(h: &hyper::HeaderMap, token: &str) -> bool {
     let has = |k: &str, token: &str| h.get_all(k).iter().filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)));
-    has("connection", "upgrade") && has("upgrade", "websocket")
+    has("connection", "upgrade") && has("upgrade", token)
 }
 
 /// Joins two upgraded connections both ways, until each side is done.

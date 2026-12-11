@@ -606,11 +606,13 @@ async fn exchange(node: Arc<Node>, conn: &Conn, id: u32, shared: &Shared, head: 
     let upgrading = head.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("upgrade"));
     for (k, v) in &head.headers {
         let lower = k.to_ascii_lowercase();
-        if HOP.contains(&lower.as_str()) && !(upgrading && lower == "connection") {
+        if (HOP.contains(&lower.as_str()) && !(upgrading && lower == "connection")) || lower == crate::server::UPLINK_HEADER {
             continue;
         }
         req = req.header(k.as_str(), v.as_str());
     }
+    // the router refuses what the uplink can't carry (a guest port as TCP)
+    req = req.header(crate::server::UPLINK_HEADER, "1");
     let req = req.body(body).map_err(|e| format!("the request: {e}"))?;
     let mut resp = send.send_request(req).await.map_err(|e| format!("the router: {e}"))?;
     let status = resp.status().as_u16();
