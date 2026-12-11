@@ -1,4 +1,4 @@
-//! The placer's book (docs/placer.md, The book): the one home of where
+//! The placer's book (docs/placer.md, The book): the one authority on where
 //! each container runs. It holds:
 //!
 //! - each container's engine (`placed`), and the platform's handler for
@@ -293,21 +293,21 @@ mod tests {
     #[test]
     fn places_and_forgets() {
         let mut b = Book::default();
-        b.place("x", "mac-b", Some("unix:/h".into()), 1).unwrap();
-        b.place("y", "mac-b", None, 2).unwrap();
-        b.place("z", "mac-a", None, 3).unwrap();
+        b.place("x", "machine-2", Some("unix:/h".into()), 1).unwrap();
+        b.place("y", "machine-2", None, 2).unwrap();
+        b.place("z", "machine-1", None, 3).unwrap();
         assert_eq!(b.placement("y").unwrap().handler, None, "a taken-in container has no handler of its own");
         assert_eq!(b.handler.as_deref(), Some("unix:/h"), "the platform's last handler");
-        b.place("x", "mac-b", None, 4).unwrap();
+        b.place("x", "machine-2", None, 4).unwrap();
         assert_eq!(b.placement("x").unwrap().handler.as_deref(), Some("unix:/h"), "a start's answer keeps its handler");
-        assert_eq!(b.forget_engine("mac-b"), ["x", "y"]);
-        assert_eq!((b.engine_of("x"), b.engine_of("y"), b.engine_of("z")), (None, None, Some("mac-a")));
-        b.place("x", "mac-a", Some("unix:/h".into()), 10).unwrap();
-        b.place("x", "mac-b", None, 0).unwrap();
+        assert_eq!(b.forget_engine("machine-2"), ["x", "y"]);
+        assert_eq!((b.engine_of("x"), b.engine_of("y"), b.engine_of("z")), (None, None, Some("machine-1")));
+        b.place("x", "machine-1", Some("unix:/h".into()), 10).unwrap();
+        b.place("x", "machine-2", None, 0).unwrap();
         assert_eq!(b.placement("x").unwrap().handler, None, "moved: its handler there is its start's");
-        b.forget("x", "mac-a");
-        assert_eq!(b.engine_of("x"), Some("mac-b"), "forgotten only on its own engine");
-        b.forget("x", "mac-b");
+        b.forget("x", "machine-1");
+        assert_eq!(b.engine_of("x"), Some("machine-2"), "forgotten only on its own engine");
+        b.forget("x", "machine-2");
         assert_eq!(b.engine_of("x"), None);
     }
 

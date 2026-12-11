@@ -1,5 +1,5 @@
 //! The node on `listen`, in one process, for a platform that dials it
-//! (a placer on the box beside it, docs/node.md, Placement): a guest port
+//! (a placer on another machine, docs/node.md, Placement): a guest port
 //! as TCP (`server::TCP_UPGRADE`), and intercepted bodies handed to the
 //! platform whole or streamed (`egress::signed_body`). Against the fake
 //! engine (a lower-rung test double: no VMs) and a stand-in platform that

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Engines one placer fronts, at most: one per machine of a box.
+/// Engines one placer fronts, at most: one per machine.
 pub const ENGINES_MAX: usize = 16;
 /// How long an engine may not answer before its containers count as gone,
 /// by default: past a network's blip and a node's restart, short of the
@@ -135,7 +135,7 @@ mod tests {
         .unwrap()
     }
 
-    // Goal: a box's config checks, valid; each shape the placer can't run
+    // Goal: a placer's config checks, valid; each shape the placer can't run
     // on is refused with what to fix, invalid.
     #[test]
     fn checks() {

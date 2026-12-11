@@ -31,8 +31,8 @@ Linux/KVM test node, 2026-10-01, with seccomp enforced
 | Hermes (`nousresearch/hermes-agent:v2026.9.24`) to serving | 4.47 s, 250 ms of it the engine |
 | celld's conformance Worker, every method of `ctx.container` | 25 of 25 |
 
-Placement across machines is the placer's (docs/placer.md): one box's
-computers on several machines, by free memory, started elsewhere when a
+Placement across machines is the placer's (docs/placer.md): one
+platform's computers on several machines, by free memory, started elsewhere when a
 machine goes away. What is not done: live migration, no warm (paused) tier, as
 on Cloudflare; libkrunfw is not yet distributed with
 binaries (a licensing question: a GPL kernel inside an LGPL library); and
@@ -65,7 +65,7 @@ simulator, its e2e and CLI) was cut, as fragment decided (its
 | `crates/egress` | a VM's egress: Cloudflare's rules (128 entries), fake addresses for names, a resolver, and the node-side proxy that intercepts TLS with the node's CA |
 | `crates/engine` | `sandcastle-engine`: the root service holding the node's VMs, serving Cloudflare's API on a unix socket |
 | `crates/node` | `sandcastle-node`: the engine's API on the network, every call signed (docs/node.md) |
-| `crates/placer` | `sandcastle-placer`: several machines' engines as one engine, for one box (docs/placer.md) |
+| `crates/placer` | `sandcastle-placer`: several machines' engines as one engine, for one platform (docs/placer.md) |
 | `crates/krun-spike` | `sandcastle-krun-spike`: the driver, each scenario's evidence as JSON, and `reset` |
 
 The engine's API is HTTP/1.1 with JSON on `engine.sock` in its state

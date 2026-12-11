@@ -1,5 +1,5 @@
 //! A placer in front of two machines' engines, in one process: this
-//! machine's (mac-a) on its sockets, another's (mac-b) through its
+//! machine's (machine-1) on its sockets, another's (machine-2) through its
 //! sandcastle-node, over a TCP "wire" the test can cut, as a machine goes
 //! away. Both engines are the fake engine (a lower-rung test double: no
 //! VMs, nothing isolated); celld is a stand-in that speaks the engine's API
@@ -38,7 +38,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The network between the machines: a TCP relay to mac-b's node that
+/// The network between the machines: a TCP relay to machine-2's node that
 /// the test cuts (every connection dropped, none taken) and mends, and
 /// that can hold the connections whose request names `hold` (taken, and
 /// nothing passed on until the hold ends or the wire is cut).
@@ -136,7 +136,7 @@ async fn celld_handler(path: &Path) -> Arc<Mutex<Vec<Took>>> {
     took
 }
 
-/// mac-b's node, on `listen`, over `fake`'s sockets, its intercepts to the
+/// machine-2's node, on `listen`, over `fake`'s sockets, its intercepts to the
 /// placer at `platform`.
 async fn node(dir: &Path, fake: &FakeEngine, platform: std::net::SocketAddr) -> std::net::SocketAddr {
     let secret_file = dir.join("node.secret");
@@ -152,7 +152,7 @@ async fn node(dir: &Path, fake: &FakeEngine, platform: std::net::SocketAddr) -> 
         platform: format!("http://{platform}/"),
         ca_file: None,
         uplink: None,
-        labels: [("node".to_string(), "mac-b".to_string())].into(),
+        labels: [("node".to_string(), "machine-2".to_string())].into(),
     };
     assert_eq!(config.check(), Ok(()));
     let node = Arc::new(sandcastle_node::Node {
@@ -167,7 +167,7 @@ async fn node(dir: &Path, fake: &FakeEngine, platform: std::net::SocketAddr) -> 
 }
 
 fn placer_config(dir: &Path, a: &FakeEngine, wire: std::net::SocketAddr, egress: std::net::SocketAddr) -> PlacerConfig {
-    let secret_file = dir.join("mac-b.secret");
+    let secret_file = dir.join("machine-2.secret");
     std::fs::write(&secret_file, SECRET).unwrap();
     PlacerConfig {
         listen: dir.join("p"),
@@ -175,8 +175,8 @@ fn placer_config(dir: &Path, a: &FakeEngine, wire: std::net::SocketAddr, egress:
         egress_listen: egress,
         gone_after_s: GONE_AFTER_S,
         engines: vec![
-            EngineEntry { id: "mac-a".into(), socket: Some(a.engine.clone()), node: None, secret_file: None },
-            EngineEntry { id: "mac-b".into(), socket: None, node: Some(format!("http://{wire}")), secret_file: Some(secret_file) },
+            EngineEntry { id: "machine-1".into(), socket: Some(a.engine.clone()), node: None, secret_file: None },
+            EngineEntry { id: "machine-2".into(), socket: None, node: Some(format!("http://{wire}")), secret_file: Some(secret_file) },
         ],
     }
 }
@@ -331,21 +331,21 @@ async fn places_across_machines_and_survives_one_that_goes() {
         assert!(since.elapsed() < WAIT, "the placer never answered");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    until_reach(&celld, "mac-b", "up", WAIT).await;
+    until_reach(&celld, "machine-2", "up", WAIT).await;
     let h = celld.health().await.unwrap();
     assert_eq!((h["memory_mib_max"].as_u64(), h["memory_mib"].as_u64()), (Some(5120), Some(0)), "the sum of both: {h}");
 
-    // where there is room: mac-b has the most, and a pinned image is pulled there first
+    // where there is room: machine-2 has the most, and a pinned image is pulled there first
     celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-b"));
+    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("machine-2"));
     let (_, images) = raw(&b.engine, "GET", "/v1/images", serde_json::Value::Null).await;
-    assert_eq!(images, serde_json::json!([{ "reference": PINNED }]), "pulled onto mac-b before its start");
-    // an image only loaded here stays here, though mac-b has more room
+    assert_eq!(images, serde_json::json!([{ "reference": PINNED }]), "pulled onto machine-2 before its start");
+    // an image only loaded here stays here, though machine-2 has more room
     celld.start("c2", &start_of(LOADED, "basic", &handler), true).await.unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("c2").map(str::to_string)).as_deref(), Some("mac-a"));
-    // mac-a is full: mac-b
+    assert_eq!(placer.read(|bk| bk.engine_of("c2").map(str::to_string)).as_deref(), Some("machine-1"));
+    // machine-1 is full: machine-2
     celld.start("c3", &start_of(PINNED, "basic", &handler), true).await.unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("mac-b"));
+    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("machine-2"));
     // a start of a running one is its engine's to refuse
     let again = celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
     assert_eq!(again.status(), Some(409), "{again}");
@@ -356,9 +356,9 @@ async fn places_across_machines_and_survives_one_that_goes() {
     let listed = running(&celld).await;
     assert_eq!(listed, ["c2", "c1", "c3"], "this machine's first");
 
-    // mac-b's computer, through the placer: exec both ways, a port, an intercept
-    let (out, ended) = exec(&celld, "c1", &["echo", "from", "mac-b"], None).await;
-    assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("from mac-b\n", Some(0)));
+    // machine-2's computer, through the placer: exec both ways, a port, an intercept
+    let (out, ended) = exec(&celld, "c1", &["echo", "from", "machine-2"], None).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("from machine-2\n", Some(0)));
     let (out, ended) = exec(&celld, "c1", &["cat"], Some((b"stdin crosses", StdinEnd::Frame))).await;
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("stdin crosses", Some(0)));
     // input ended by shutting the write side: the output still comes, to its exit
@@ -366,12 +366,12 @@ async fn places_across_machines_and_survives_one_that_goes() {
         let (out, ended) = exec(&celld, name, &["cat"], Some((b"then shut", StdinEnd::Shut))).await;
         assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("then shut", Some(0)), "{name}");
     }
-    // the engine's other calls reach mac-b's: reclaim
+    // the engine's other calls reach machine-2's: reclaim
     let (status, reclaimed) = raw(&config.listen.join("engine.sock"), "POST", "/v1/containers/c1/reclaim", serde_json::Value::Null).await;
     assert_eq!((status, reclaimed["freeKibAfter"].as_u64()), (200, Some(0)), "{reclaimed}");
     let answer = guest_port(&ports_sock, "c1", 8080, "c1.fragment.test");
     assert!(answer.starts_with("HTTP/1.1 200") && answer.contains(r#""container":"c1""#) && answer.contains(r#""host":"c1.fragment.test""#), "{answer}");
-    assert!(guest_port(&ports_sock, "c2", 8080, "c2.test").contains(r#""container":"c2""#), "mac-a's port, as the engine hands it");
+    assert!(guest_port(&ports_sock, "c2", 8080, "c2.test").contains(r#""container":"c2""#), "machine-1's port, as the engine hands it");
     let (_, fetched) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", serde_json::json!({ "method": "POST", "url": "http://files.fragment.internal:8080/f?x=1", "body": "a save" })).await;
     assert_eq!((fetched["status"].as_u64(), fetched["body"].as_str()), (Some(200), Some("celld took it")), "{fetched}");
     assert_eq!(
@@ -383,32 +383,32 @@ async fn places_across_machines_and_survives_one_that_goes() {
     let (_, fetched) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", chunked).await;
     assert_eq!(fetched["status"].as_u64(), Some(200), "{fetched}");
     assert_eq!(took.lock().unwrap().last().map(|t| (t.path.clone(), t.body.clone())), Some(("/g".into(), "a chunked get".into())));
-    // a snapshot on mac-b, and a start from it, there
+    // a snapshot on machine-2, and a start from it, there
     let snap = celld.snapshot("c3", Some("kept".into())).await.unwrap();
     celld.destroy("c3", None).await.unwrap();
     let from: StartRequest = serde_json::from_value(serde_json::json!({ "containerSnapshot": { "id": snap.id }, "enableInternet": false, "instance": "basic", "handler": format!("unix:{}", handler.display()) })).unwrap();
     celld.start("c3", &from, true).await.unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("mac-b"));
+    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("machine-2"));
 
-    // the wire is cut: a held wait holds, until mac-b counts as gone
+    // the wire is cut: a held wait holds, until machine-2 counts as gone
     let w = celld.clone();
     let held = tokio::spawn(async move { w.wait("c1").await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let cut = Instant::now();
     wire.cut.send_replace(true);
-    until_reach(&celld, "mac-b", "unreachable", WAIT).await;
+    until_reach(&celld, "machine-2", "unreachable", WAIT).await;
     assert!(!held.is_finished(), "held while it doesn't answer");
     let exit = tokio::time::timeout(Duration::from_secs(GONE_AFTER_S) + WAIT, held).await.expect("the wait ends").unwrap().unwrap();
     let after = cut.elapsed();
     assert!(after >= Duration::from_secs(GONE_AFTER_S - 3), "not before gone_after: {after:?}");
     assert_eq!((exit.signal, exit.destroyed), (Some(9), false), "a crash: {exit:?}");
     assert!(exit.error.as_deref().unwrap_or("").contains("went away"), "{exit:?}");
-    let mb = engine_health(&celld, "mac-b").await;
+    let mb = engine_health(&celld, "machine-2").await;
     assert_eq!((mb["reach"].as_str(), mb["placed"].as_u64()), (Some("gone"), Some(0)), "{mb}");
     assert!(celld.inspect("c1").await.unwrap().is_none(), "placed nowhere: not running here");
     let listed = running(&celld).await;
     assert_eq!(listed, ["c2"]);
-    // the stale copy on mac-b still runs there, and is refused here
+    // the stale copy on machine-2 still runs there, and is refused here
     let before = took.lock().unwrap().len();
     let (_, stale) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", serde_json::json!({ "url": "http://files.fragment.internal:8080/stale" })).await;
     assert_eq!(stale["status"].as_u64(), Some(403), "{stale}");
@@ -416,25 +416,25 @@ async fn places_across_machines_and_survives_one_that_goes() {
     // woken again: here, once there is room
     celld.destroy("c2", None).await.unwrap();
     celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
+    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("machine-1"));
 
     // mended: the stale copies are strays, destroyed there first
     wire.cut.send_replace(false);
-    until_reach(&celld, "mac-b", "up", WAIT).await;
+    until_reach(&celld, "machine-2", "up", WAIT).await;
     for name in ["c1", "c3"] {
         let (status, info) = raw(&b.engine, "GET", &format!("/v1/containers/{name}"), serde_json::Value::Null).await;
         assert_eq!((status, info["running"].as_bool(), info["exit"]["destroyed"].as_bool()), (200, Some(false), Some(true)), "{name}: {info}");
         assert!(info["exit"]["error"].as_str().unwrap_or("").contains("stray"), "{info}");
     }
-    let mb = engine_health(&celld, "mac-b").await;
+    let mb = engine_health(&celld, "machine-2").await;
     assert_eq!(mb["placed"].as_u64(), Some(0), "{mb}");
     let listed = running(&celld).await;
     assert_eq!(listed, ["c1"], "the live copy only");
-    assert_eq!(celld.inspect("c1").await.unwrap().unwrap().labels.get("node"), None, "mac-a's, not mac-b's");
+    assert_eq!(celld.inspect("c1").await.unwrap().unwrap().labels.get("node"), None, "machine-1's, not machine-2's");
 
     // a placer started again over the same book
     let again = Placer::new(PlacerConfig { listen: dir.join("p2"), ..config }).unwrap();
-    assert_eq!(again.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
+    assert_eq!(again.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("machine-1"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -442,10 +442,10 @@ async fn places_across_machines_and_survives_one_that_goes() {
 // that machine answers, and stays there until that machine answers about
 // it, so neither a lost answer nor the placer's own restart leaves two
 // copies, or one it doesn't know of:
-// - valid: while a start waits on mac-b, the book already places it there;
+// - valid: while a start waits on machine-2, the book already places it there;
 // - invalid: its answer lost, the start fails (502) and is tried nowhere
 //   else; the copy it made there after all is the booked one, kept, and a
-//   start again is mac-b's to refuse (409);
+//   start again is machine-2's to refuse (409);
 // - restart: a placer started over a book that places a computer on a
 //   machine that doesn't answer refuses to start it anywhere else (503),
 //   and its destroy answers destroyed;
@@ -480,10 +480,10 @@ async fn a_start_is_booked_before_it_is_sent() {
     let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let first = runtime();
     let (placer, celld) = serve(&config, &first, egress);
-    until_reach(&celld, "mac-b", "up", WAIT).await;
+    until_reach(&celld, "machine-2", "up", WAIT).await;
 
-    // in flight: the wire holds the start's connection to mac-b, and the
-    // book places it there before mac-b says anything
+    // in flight: the wire holds the start's connection to machine-2, and the
+    // book places it there before machine-2 says anything
     wire.hold.send_replace(Some("/v1/containers/slow/start"));
     let c = celld.clone();
     let h = handler.clone();
@@ -494,39 +494,39 @@ async fn a_start_is_booked_before_it_is_sent() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let booked = placer.read(|bk| bk.placement("slow").cloned()).unwrap();
-    assert_eq!((booked.engine.as_str(), booked.started_at_ms, slow.is_finished()), ("mac-b", 0, false), "booked, unanswered");
+    assert_eq!((booked.engine.as_str(), booked.started_at_ms, slow.is_finished()), ("machine-2", 0, false), "booked, unanswered");
     // its answer lost: failed, tried nowhere else, still booked there
     wire.cut.send_replace(true);
     wire.hold.send_replace(None);
     let lost = tokio::time::timeout(WAIT, slow).await.expect("the start ends").unwrap().unwrap_err();
     assert_eq!(lost.status(), Some(502), "{lost}");
     let booked = placer.read(|bk| bk.placement("slow").map(|p| (p.engine.clone(), p.started_at_ms)));
-    assert_eq!(booked, Some(("mac-b".to_string(), 0)), "booked until mac-b answers about it");
+    assert_eq!(booked, Some(("machine-2".to_string(), 0)), "booked until machine-2 answers about it");
     assert_eq!(raw(&a.engine, "GET", "/v1/containers/slow", serde_json::Value::Null).await.0, 404, "not started here");
     // it started there after all (a start the engine took before the cut)
     let (status, _) = raw(&b.engine, "POST", "/v1/containers/slow/start", serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
     assert!(status < 300, "{status}");
     wire.cut.send_replace(false);
-    until_reach(&celld, "mac-b", "up", WAIT).await;
+    until_reach(&celld, "machine-2", "up", WAIT).await;
     let again = celld.start("slow", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
-    assert_eq!(again.status(), Some(409), "mac-b's to refuse: {again}");
-    assert_eq!(placer.read(|bk| bk.engine_of("slow").map(str::to_string)).as_deref(), Some("mac-b"), "the copy there is the booked one");
+    assert_eq!(again.status(), Some(409), "machine-2's to refuse: {again}");
+    assert_eq!(placer.read(|bk| bk.engine_of("slow").map(str::to_string)).as_deref(), Some("machine-2"), "the copy there is the booked one");
     assert_eq!(running(&celld).await, ["slow"], "kept, not a stray");
     wire.cut.send_replace(true);
     drop(placer);
     first.shutdown_background();
 
-    // the placer went away while mac-b ran two computers: one the book
+    // the placer went away while machine-2 ran two computers: one the book
     // places there, and one whose start there it booked and never heard of
     for name in ["kept", "mid"] {
         let (status, _) = raw(&b.engine, "POST", &format!("/v1/containers/{name}/start"), serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
         assert!(status < 300, "{name}: {status}");
     }
-    let known = ["mac-a", "mac-b"].iter().map(|s| s.to_string()).collect();
+    let known = ["machine-1", "machine-2"].iter().map(|s| s.to_string()).collect();
     let (mut book, _) = sandcastle_placer::Book::load(&config.state_dir, &known).unwrap();
-    book.place("kept", "mac-b", None, 0).unwrap();
-    book.place("mid", "mac-b", None, 0).unwrap();
-    book.place("unsent", "mac-b", None, 0).unwrap();
+    book.place("kept", "machine-2", None, 0).unwrap();
+    book.place("mid", "machine-2", None, 0).unwrap();
+    book.place("unsent", "machine-2", None, 0).unwrap();
     book.save(&config.state_dir).unwrap();
     let second = runtime();
     let (placer, celld) = serve(&PlacerConfig { listen: dir.join("p2"), ..config.clone() }, &second, std::net::TcpListener::bind(egress_addr).unwrap());
@@ -542,16 +542,16 @@ async fn a_start_is_booked_before_it_is_sent() {
     assert!(ended.destroyed, "{ended:?}");
     assert_eq!(placer.read(|bk| bk.engine_of("mid").map(str::to_string)), None);
 
-    // mac-b answers: its stray is destroyed, what the book places stays
+    // machine-2 answers: its stray is destroyed, what the book places stays
     wire.cut.send_replace(false);
-    until_reach(&celld, "mac-b", "up", WAIT).await;
+    until_reach(&celld, "machine-2", "up", WAIT).await;
     let (_, mid) = raw(&b.engine, "GET", "/v1/containers/mid", serde_json::Value::Null).await;
     assert_eq!((mid["running"].as_bool(), mid["exit"]["destroyed"].as_bool()), (Some(false), Some(true)), "{mid}");
     assert!(mid["exit"]["error"].as_str().unwrap_or("").contains("stray"), "{mid}");
     let (_, kept) = raw(&b.engine, "GET", "/v1/containers/kept", serde_json::Value::Null).await;
     assert_eq!(kept["running"].as_bool(), Some(true), "{kept}");
     // booked there, not there yet: sent there alone; the booked start
-    // lands first (as one mid-start would), so mac-b refuses this one
+    // lands first (as one mid-start would), so machine-2 refuses this one
     // (409), and the copy there is the booked one, kept
     let holds = wire.holds.load(std::sync::atomic::Ordering::SeqCst);
     wire.hold.send_replace(Some("/v1/containers/unsent/start"));
@@ -568,13 +568,13 @@ async fn a_start_is_booked_before_it_is_sent() {
     wire.hold.send_replace(None);
     let refused = tokio::time::timeout(WAIT, unsent).await.expect("the start ends").unwrap().unwrap_err();
     assert_eq!(refused.status(), Some(409), "{refused}");
-    assert_eq!(placer.read(|bk| bk.engine_of("unsent").map(str::to_string)).as_deref(), Some("mac-b"), "still booked there");
+    assert_eq!(placer.read(|bk| bk.engine_of("unsent").map(str::to_string)).as_deref(), Some("machine-2"), "still booked there");
     let mut listed = running(&celld).await;
     listed.sort();
     assert_eq!(listed, ["kept", "slow", "unsent"]);
-    // and the next probe keeps it: three changes of mac-b's status hold a
+    // and the next probe keeps it: three changes of machine-2's status hold a
     // whole probe (its health, then its reconcile) begun after this
-    let mut status = placer.engine("mac-b").unwrap().status.subscribe();
+    let mut status = placer.engine("machine-2").unwrap().status.subscribe();
     for _ in 0..3 {
         tokio::time::timeout(WAIT, status.changed()).await.expect("probed again").unwrap();
     }

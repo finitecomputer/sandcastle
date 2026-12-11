@@ -1,22 +1,42 @@
-# The placer: one box's computers on several machines
+# The placer: a platform's computers on several machines
 
-*Written 2026-12-11, for fragment's self-hosted box: a box that runs its
-people's computers on more than one Mac.*
+*Written 2026-12-11.*
 
-One engine runs the VMs of one machine. A box that needs more room for
-computers than one machine has adds machines, and the **placer** makes
-their engines one engine to the platform:
+The words, here and in the code:
+
+- **machine:** what runs computers: one computer, or the Linux VM on one;
+- **engine:** runs one machine's computers (`sandcastle-engine`: root,
+  on its machine's unix sockets alone);
+- **node:** an engine offered over the network, every call to it signed
+  (`sandcastle-node`, docs/node.md);
+- **placer:** chooses an engine for each computer, and keeps the book of
+  where each one runs (`sandcastle-placer`).
+
+A platform that needs more room for computers than one machine has adds
+machines, each offering its engine as a node, and the placer makes their
+engines one engine to the platform:
 
 ```
-the box's machine (mac-a)                        another machine (mac-b)
-├── celld ── engine.sock, ports.sock             └── Linux VM
-│              │                                     ├── sandcastle-engine   root, its unix sockets only
-├── sandcastle-placer   celld's user             │   └── sandcastle-node     unprivileged, listen on the tailnet
-│     ├── this machine's engine, on its sockets ─┘          ▲
-│     └── mac-b's, through its node ─── signed HTTP over the tailnet
-│     ◄── mac-b's intercepts, signed, to egress_listen
+the platform's machine                           another machine
+├── celld ── engine.sock, ports.sock             ├── sandcastle-engine   root, its unix sockets only
+│              │                                 └── sandcastle-node     unprivileged, listening on a private network
+├── sandcastle-placer   celld's user                         ▲
+│     ├── this machine's engine, on its sockets              │
+│     └── each other machine's, through its node ── signed HTTP
+│     ◄── their intercepts, signed, to egress_listen
 └── sandcastle-engine   root
 ```
+
+The same shape serves:
+
+- a self-hosted box that adds spare Macs for its people's computers: the
+  box's machine runs the placer, and each other Mac's Linux VM a node;
+- a private (TEE) home's computers on more machines than its own: placed
+  the same way, their sealed traffic carried home by a transport (A
+  transport, below);
+- later, a person's own spare machine, offered as a node to their own
+  placer, running only their computers. Not built; nothing here assumes
+  a node belongs to the placer's operator.
 
 celld speaks the engine's API to the placer's `engine.sock` and
 `ports.sock`, as it would to an engine's: `CELLD_CONTAINER_ENGINE` names
@@ -33,11 +53,11 @@ the nodes are on the network.
 
 ## What a computer keeps, and where
 
-A computer's state is not in any engine. Its saves go to the box
+A computer's state is not in any engine. Its saves go to the platform
 (fragment's DirectoryBackup, through an intercept), and its disk, where it
-has one, is backed by the box's bucket. So a computer can start on any
-machine, from its save, and a machine that goes away loses no computer's
-saved state, only what it had not yet saved.
+has one, is backed by the platform's bucket. So a computer can start on
+any machine, from its save, and a machine that goes away loses no
+computer's saved state, only what it had not yet saved.
 
 What does stay on one machine:
 
@@ -80,7 +100,7 @@ which either holds the copy it made (409, the placed one) or starts it.
 ## The book
 
 Where each container runs is the placer's book (`state_dir/state.json`,
-written whole after each change). It is the one home of that fact, and
+written whole after each change). It is the one place that fact lives, and
 the only authority on it:
 
 - each container's engine, and the handler its start named for its
@@ -124,7 +144,7 @@ This machine's engine is never gone: the placer runs beside it.
 `gone_after` trades a person's wait for a blip's cost. A computer on a
 machine that went away waits up to `gone_after` before it starts
 elsewhere; a shorter one makes a network's blip restart computers that
-were fine. A machine cut off from the box keeps its VMs running after
+were fine. A machine cut off from the placer keeps its VMs running after
 their placements end, until it answers and they are destroyed as strays.
 Their intercepts (their saves among them) are refused from the moment
 their placements end, so the copy started elsewhere is the only one
@@ -185,8 +205,8 @@ signed `UNSIGNED-PAYLOAD` (docs/node.md, Intercepts).
   "egress_listen": "100.64.0.1:7301",
   "gone_after_s": 120,
   "engines": [
-    { "id": "mac-a", "socket": "/var/lib/sandcastle/engine.sock" },
-    { "id": "mac-b", "node": "http://100.64.0.2:7300", "secret_file": "/etc/sandcastle-placer/mac-b.secret" }
+    { "id": "machine-1", "socket": "/var/lib/sandcastle/engine.sock" },
+    { "id": "machine-2", "node": "http://100.64.0.2:7300", "secret_file": "/etc/sandcastle-placer/machine-2.secret" }
   ]
 }
 ```
@@ -196,21 +216,23 @@ signed `UNSIGNED-PAYLOAD` (docs/node.md, Intercepts).
   `CELLD_CONTAINER_ENGINE=krun:<listen>/engine.sock` names.
 - `state_dir`: the book.
 - `egress_listen`: where the nodes hand intercepts over: this machine's
-  tailnet address. Each node's `platform` is `http://<this>`.
+  address on the network the machines share (a tailnet, say). Each
+  node's `platform` is `http://<this>`.
 - `gone_after_s`: 10 to 3600.
 - `engines`: 1 to 16, ids of `a-z`, `0-9` and `-`; exactly one is this
-  machine's (`socket`), each other a node's origin on the tailnet
-  (`node`, plain `http://`: the tailnet encrypts it, and every call is
-  signed) and the secret it shares with that node (`secret_file`).
+  machine's (`socket`), each other a node's origin on the private
+  network (`node`, plain `http://`: the network encrypts it, a tailnet
+  does, and every call is signed) and the secret it shares with that
+  node (`secret_file`).
 
 Taking a machine out of `engines` forgets the containers placed there:
 the platform finds them gone and starts them again.
 
 ## Another machine
 
-On the new machine, the engine as docs/mac.md, steps 1 to 6 (its
-`memory_mib_max` is what this machine gives computers). Then its node,
-listening, not dialing: `/etc/sandcastle-node/node.json`:
+On the new machine, its engine (on a Mac, as docs/mac.md, steps 1 to 6;
+its `memory_mib_max` is what this machine gives computers). Then its
+node, listening, not dialing: `/etc/sandcastle-node/node.json`:
 
 ```json
 {
@@ -220,17 +242,29 @@ listening, not dialing: `/etc/sandcastle-node/node.json`:
   "egress": "/run/sandcastle-node/egress.sock",
   "secret_file": "/etc/sandcastle-node/node.secret",
   "platform": "http://100.64.0.1:7301",
-  "labels": { "node": "mac-b" }
+  "labels": { "node": "machine-2" }
 }
 ```
 
 The secret is 32 random bytes (`openssl rand -hex 32`), the same file on
 both ends: the node's `secret_file`, and the placer's for that engine.
-The node's port is reachable from the box's machine alone: on a Mac its
-VM's port is forwarded from the Mac's tailnet address, and the tailnet's
-policy lets only the box's machine reach it. The new machine's engine
-needs the box's `front_door` and `trusted_images` too, so its computers
-reach the box's apps by name and pull what the box's release pins.
+The node's port is reachable from the placer's machine alone: on a Mac
+its VM's port is forwarded from the Mac's tailnet address, and the
+tailnet's policy lets only the placer's machine reach it. The new
+machine's engine needs the platform's `front_door` and `trusted_images`
+too, so its computers reach the platform's apps by name and pull what
+its release pins.
+
+## A transport
+
+A node sends what is the platform's to one address, its `platform` (the
+placer's `egress_listen`), and its computers' internet leaves from its
+own machine, through its engine's egress. A private home's computers on
+another machine need both carried back to the home, sealed, so that
+their traffic leaves where the home's does. That is a transport beneath
+those two addresses (a relay over the home's attested session), not a
+second placement: the placer, its book and its signed calls stay as
+they are. Not built.
 
 ## Evidence (2026-12-11)
 

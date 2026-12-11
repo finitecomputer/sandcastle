@@ -322,7 +322,7 @@ network's job:
 | Where the node is | How the platform reaches it |
 |---|---|
 | The platform's own box | `listen` on loopback |
-| Another machine of the platform's box | `listen` on the tailnet the machines share, behind a placer (docs/placer.md) |
+| Another machine of the platform's | `listen` on the private network the machines share, behind a placer (docs/placer.md) |
 | A LAN or an intranet | a private address, with TLS from the operator's CA in front (`ca_file` covers the node's calls back) |
 | A datacenter | a public address, with TLS in front |
 | Behind NAT, or a network that allows only outbound HTTPS | the uplink: the node dials a WebSocket out to the platform, which serves this same API over it (The uplink) |
