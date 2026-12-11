@@ -459,8 +459,10 @@ Found on the way, and fixed on `arm64`:
   stub's bases (`rust:1.99-alpine`, `busybox:1.37-musl`) and Hermes'
   upstream (`nousresearch/hermes-agent`) publish arm64, but our Hermes
   Dockerfile downloads litestream's `linux-x86_64` tarball by checksum,
-  so it needs the arm64 one per `TARGETARCH`. Placement across nodes
-  must send a computer only to a node of its image's architecture.
+  so it needs the arm64 one per `TARGETARCH`. A placer (docs/placer.md)
+  pulls a pinned image onto another machine by its digest: an index's
+  digest gives each machine its own architecture's image, and a pull that
+  finds none for a machine passes that machine over for the start.
 - **A real Mac.** Nested KVM under Apple's hypervisor (its vGIC and
   timers) and the real timings are unmeasured.
 - **The port scenario** timed out on its echo server under emulation:

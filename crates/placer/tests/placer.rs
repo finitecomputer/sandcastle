@@ -1,0 +1,391 @@
+//! A placer in front of two machines' engines, in one process: this
+//! machine's (mac-a) on its sockets, another's (mac-b) through its
+//! sandcastle-node, over a TCP "wire" the test can cut, as a machine goes
+//! away. Both engines are the fake engine (a lower-rung test double: no
+//! VMs, nothing isolated); celld is a stand-in that speaks the engine's API
+//! to the placer's sockets and takes intercepts on its handler socket, as
+//! celld's krun backend does. Nothing here needs root or another process:
+//! `cargo test -p sandcastle-placer --test placer`.
+
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, Response};
+use sandcastle_engine::exec_stream::{self, Decoder, Stream};
+use sandcastle_engine::{EngineClient, ExecRequest, StartRequest};
+use sandcastle_fake_engine::{FakeEngine, Options};
+use sandcastle_placer::config::{EngineEntry, PlacerConfig};
+use sandcastle_placer::Placer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const SECRET: &[u8] = b"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+/// The shortest `gone_after` a configuration may set.
+const GONE_AFTER_S: u64 = 10;
+/// Any wait in these tests, at most, but a machine's going.
+const WAIT: Duration = Duration::from_secs(20);
+const PINNED: &str = "registry.test/computer@sha256:00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa";
+const LOADED: &str = "fragment-dev/loaded-here";
+
+fn scratch(name: &str) -> PathBuf {
+    // short: a unix socket's path has 107 bytes
+    let dir = PathBuf::from(format!("/tmp/scp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The network between the machines: a TCP relay to mac-b's node that
+/// the test cuts (every connection dropped, none taken) and mends.
+struct Wire {
+    addr: std::net::SocketAddr,
+    cut: tokio::sync::watch::Sender<bool>,
+}
+
+impl Wire {
+    async fn to(to: std::net::SocketAddr) -> Wire {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cut, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            // Unbounded by design: the test's life.
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                if *rx.borrow() {
+                    continue;
+                }
+                let mut rx = rx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut s) = tokio::net::TcpStream::connect(to).await else { return };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}
+                        _ = rx.wait_for(|cut| *cut) => {}
+                    }
+                });
+            }
+        });
+        Wire { addr, cut }
+    }
+}
+
+/// One intercept as the stand-in celld's handler took it.
+#[derive(Debug, Clone, PartialEq)]
+struct Took {
+    path: String,
+    host: String,
+    container: String,
+    intercept: String,
+    body: String,
+    leaked: Vec<String>,
+}
+
+/// celld's intercept socket, standing in: takes each request, answers 200.
+async fn celld_handler(path: &Path) -> Arc<Mutex<Vec<Took>>> {
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let took = Arc::new(Mutex::new(vec![]));
+    let t = took.clone();
+    tokio::spawn(async move {
+        // Unbounded by design: the test's life.
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let t = t.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                    let t = t.clone();
+                    async move {
+                        let h = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let (host, container, intercept) = (h("host"), h("x-sandcastle-container"), h("x-sandcastle-intercept"));
+                        // what only the hop between the machines may carry
+                        let leaked = ["x-sandcastle-auth", "x-sandcastle-path", "x-sandcastle-guest-host"].iter().filter(|k| req.headers().contains_key(**k)).map(|k| k.to_string()).collect();
+                        let path = req.uri().path_and_query().unwrap().as_str().to_string();
+                        let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
+                        t.lock().unwrap().push(Took { path, host, container, intercept, body, leaked });
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"celld took it"))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
+            });
+        }
+    });
+    took
+}
+
+/// mac-b's node, on `listen`, over `fake`'s sockets, its intercepts to the
+/// placer at `platform`.
+async fn node(dir: &Path, fake: &FakeEngine, platform: std::net::SocketAddr) -> std::net::SocketAddr {
+    let secret_file = dir.join("node.secret");
+    std::fs::write(&secret_file, SECRET).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = sandcastle_node::NodeConfig {
+        listen: Some(addr),
+        engine: fake.engine.clone(),
+        ports: fake.ports.clone(),
+        egress: dir.join("egress.sock"),
+        secret_file,
+        platform: format!("http://{platform}/"),
+        ca_file: None,
+        uplink: None,
+        labels: [("node".to_string(), "mac-b".to_string())].into(),
+    };
+    assert_eq!(config.check(), Ok(()));
+    let node = Arc::new(sandcastle_node::Node {
+        secret: sandcastle_node::auth::Secret::new(SECRET).unwrap(),
+        platform: sandcastle_node::http::Platform::new(config.platform_base(), None).unwrap(),
+        config,
+    });
+    let egress = tokio::net::UnixListener::bind(&node.config.egress).unwrap();
+    tokio::spawn(sandcastle_node::egress::serve(node.clone(), egress));
+    tokio::spawn(sandcastle_node::server::serve(node, listener));
+    addr
+}
+
+fn placer_config(dir: &Path, a: &FakeEngine, wire: std::net::SocketAddr, egress: std::net::SocketAddr) -> PlacerConfig {
+    let secret_file = dir.join("mac-b.secret");
+    std::fs::write(&secret_file, SECRET).unwrap();
+    PlacerConfig {
+        listen: dir.join("p"),
+        state_dir: dir.join("state"),
+        egress_listen: egress,
+        gone_after_s: GONE_AFTER_S,
+        engines: vec![
+            EngineEntry { id: "mac-a".into(), socket: Some(a.engine.clone()), node: None, secret_file: None },
+            EngineEntry { id: "mac-b".into(), socket: None, node: Some(format!("http://{wire}")), secret_file: Some(secret_file) },
+        ],
+    }
+}
+
+/// The placer's health of `engine`.
+async fn engine_health(placer: &EngineClient, engine: &str) -> serde_json::Value {
+    let h = placer.health().await.unwrap();
+    h["placer"]["engines"].as_array().unwrap().iter().find(|e| e["id"] == engine).unwrap().clone()
+}
+
+async fn until_reach(placer: &EngineClient, engine: &str, reach: &str, within: Duration) {
+    let since = Instant::now();
+    // Bounded by `within`.
+    loop {
+        let h = engine_health(placer, engine).await;
+        if h["reach"] == reach {
+            return;
+        }
+        assert!(since.elapsed() < within, "{engine} not {reach} in {within:?}: {h}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn start_of(image: &str, instance: &str, handler: &Path) -> StartRequest {
+    serde_json::from_value(serde_json::json!({
+        "image": image,
+        "enableInternet": false,
+        "instance": instance,
+        "handler": format!("unix:{}", handler.display()),
+        // on a port of its own: the guest's Host names it, which the
+        // intercept's host alone doesn't
+        "intercepts": [sandcastle_engine::api::intercept(sandcastle_egress::rules::Scheme::Http, "files.fragment.internal:8080")],
+    }))
+    .unwrap()
+}
+
+/// A raw call to an engine's socket (the fake's own routes, and lists).
+async fn raw(socket: &Path, method: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+    let s = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.unwrap();
+    tokio::spawn(conn);
+    let body = if body.is_null() { Bytes::new() } else { Bytes::from(serde_json::to_vec(&body).unwrap()) };
+    let req = Request::builder().method(method).uri(path).header("host", "engine").body(Full::new(body)).unwrap();
+    let resp = send.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, if bytes.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!(String::from_utf8_lossy(&bytes))) })
+}
+
+/// What the placer lists as running (the fake keeps a destroyed
+/// container's record; the engine doesn't).
+async fn running(placer: &EngineClient) -> Vec<String> {
+    placer.list().await.unwrap().into_iter().filter(|i| i.running).map(|i| i.name).collect()
+}
+
+/// An exec through the placer: its stdout, and how it ended.
+async fn exec(placer: &EngineClient, name: &str, cmd: &[&str], stdin: Option<&[u8]>) -> (Vec<u8>, serde_json::Value) {
+    let spec = ExecRequest { cmd: cmd.iter().map(|s| s.to_string()).collect(), stdin: stdin.is_some(), ..ExecRequest::default() };
+    let up = placer.exec(name, &spec).await.unwrap();
+    let (mut r, mut w) = tokio::io::split(hyper_util::rt::TokioIo::new(up));
+    if let Some(input) = stdin {
+        w.write_all(&exec_stream::encode(Stream::Stdin, input)).await.unwrap();
+        w.write_all(&exec_stream::encode(Stream::Stdin, b"")).await.unwrap();
+    }
+    let mut d = Decoder::default();
+    let mut out = vec![];
+    let mut buf = vec![0u8; 64 << 10];
+    // Bounded by WAIT.
+    let ended = tokio::time::timeout(WAIT, async {
+        loop {
+            let n = r.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended before its last frame");
+            d.push(&buf[..n]);
+            while let Some((s, p)) = d.next_frame().unwrap() {
+                match s {
+                    Stream::Stdout => out.extend(p),
+                    Stream::Exited | Stream::Error => return serde_json::from_slice::<serde_json::Value>(&p).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("an exec ends");
+    (out, ended)
+}
+
+/// An HTTP request to a guest's port, over the socket the placer's
+/// `ports.sock` hands over.
+fn guest_port(ports: &Path, name: &str, port: u16, host: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = match sandcastle_engine::ports::connect(ports, name, port).unwrap() {
+        sandcastle_engine::ports::PortStream::Nic(s) => s,
+        other => panic!("a TCP connection, not {other:?}"),
+    };
+    s.set_read_timeout(Some(WAIT)).unwrap();
+    write!(s, "GET /hello?x=1 HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+// Goal: one placer runs computers on two machines as one engine, and a
+// machine that goes away loses its computers safely:
+// - valid: a start goes where there is room (a pinned image pulled there
+//   first; an image loaded only here stays here), and refuses for room
+//   only when no machine has it; on the other machine, exec (both ways),
+//   a guest port, an intercept back to celld (its path, its guest's Host,
+//   none of the hop's headers), a snapshot and a start from it all work;
+// - invalid: when the wire is cut, a held wait on the other machine ends
+//   as a crash once it counts as gone (not before), its computers are
+//   fenced (not listed, not inspected), and the stale copy's intercepts are
+//   refused; a computer woken again starts here;
+// - replay: when the wire is mended, the stale copies are destroyed there
+//   before it takes a start, and only the live copy is listed;
+// - restart: a placer started again over the same book knows where each
+//   computer runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn places_across_machines_and_fences_one_that_goes() {
+    let dir = scratch("all");
+    let a = FakeEngine::start_with(&dir.join("a"), Options { memory_mib_max: Some(1024) }).await.unwrap();
+    let b = FakeEngine::start_with(&dir.join("b"), Options { memory_mib_max: Some(4096) }).await.unwrap();
+    let handler = dir.join("celld.sock");
+    let took = celld_handler(&handler).await;
+    let egress = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let egress_addr = egress.local_addr().unwrap();
+    let node_addr = node(&dir.join("b"), &b, egress_addr).await;
+    let wire = Wire::to(node_addr).await;
+    let config = placer_config(&dir, &a, wire.addr, egress_addr);
+    let placer = Arc::new(Placer::new(config.clone()).unwrap());
+    std::fs::create_dir_all(&config.listen).unwrap();
+    let api = sandcastle_placer::bind_private(&config.listen.join("engine.sock")).unwrap();
+    let ports = sandcastle_placer::bind_private(&config.listen.join("ports.sock")).unwrap();
+    tokio::spawn(sandcastle_placer::serve(placer.clone(), api, ports, egress));
+    let celld = EngineClient::new(config.listen.join("engine.sock"));
+    let ports_sock = config.listen.join("ports.sock");
+    // the placer answers once this machine's engine is set against its book
+    let since = Instant::now();
+    while celld.health().await.is_err() {
+        assert!(since.elapsed() < WAIT, "the placer never answered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    until_reach(&celld, "mac-b", "up", WAIT).await;
+    let h = celld.health().await.unwrap();
+    assert_eq!((h["memory_mib_max"].as_u64(), h["memory_mib"].as_u64()), (Some(5120), Some(0)), "the sum of both: {h}");
+
+    // where there is room: mac-b has the most, and a pinned image is pulled there first
+    celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-b"));
+    let (_, images) = raw(&b.engine, "GET", "/v1/images", serde_json::Value::Null).await;
+    assert_eq!(images, serde_json::json!([{ "reference": PINNED }]), "pulled onto mac-b before its start");
+    // an image only loaded here stays here, though mac-b has more room
+    celld.start("c2", &start_of(LOADED, "basic", &handler), true).await.unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("c2").map(str::to_string)).as_deref(), Some("mac-a"));
+    // mac-a is full: mac-b
+    celld.start("c3", &start_of(PINNED, "basic", &handler), true).await.unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("mac-b"));
+    // a start of a running one is its engine's to refuse
+    let again = celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
+    assert_eq!(again.status(), Some(409), "{again}");
+    // no machine has room for a standard-1 (4 GiB): refused for room
+    let full = celld.start("big", &start_of(PINNED, "standard-1", &handler), true).await.unwrap_err();
+    assert_eq!(full.status(), Some(429), "{full}");
+    assert_eq!(placer.read(|bk| bk.engine_of("big").map(str::to_string)), None);
+    let listed = running(&celld).await;
+    assert_eq!(listed, ["c2", "c1", "c3"], "this machine's first");
+
+    // mac-b's computer, through the placer: exec both ways, a port, an intercept
+    let (out, ended) = exec(&celld, "c1", &["echo", "from", "mac-b"], None).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("from mac-b\n", Some(0)));
+    let (out, ended) = exec(&celld, "c1", &["cat"], Some(b"stdin crosses")).await;
+    assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("stdin crosses", Some(0)));
+    let answer = guest_port(&ports_sock, "c1", 8080, "c1.fragment.test");
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.contains(r#""container":"c1""#) && answer.contains(r#""host":"c1.fragment.test""#), "{answer}");
+    assert!(guest_port(&ports_sock, "c2", 8080, "c2.test").contains(r#""container":"c2""#), "mac-a's port, as the engine hands it");
+    let (_, fetched) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", serde_json::json!({ "method": "POST", "url": "http://files.fragment.internal:8080/f?x=1", "body": "a save" })).await;
+    assert_eq!((fetched["status"].as_u64(), fetched["body"].as_str()), (Some(200), Some("celld took it")), "{fetched}");
+    assert_eq!(
+        took.lock().unwrap().last().cloned().unwrap(),
+        Took { path: "/f?x=1".into(), host: "files.fragment.internal:8080".into(), container: "c1".into(), intercept: "0".into(), body: "a save".into(), leaked: vec![] }
+    );
+    // a snapshot on mac-b, and a start from it, there
+    let snap = celld.snapshot("c3", Some("kept".into())).await.unwrap();
+    celld.destroy("c3", None).await.unwrap();
+    let from: StartRequest = serde_json::from_value(serde_json::json!({ "containerSnapshot": { "id": snap.id }, "enableInternet": false, "instance": "basic", "handler": format!("unix:{}", handler.display()) })).unwrap();
+    celld.start("c3", &from, true).await.unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("c3").map(str::to_string)).as_deref(), Some("mac-b"));
+
+    // the wire is cut: a held wait holds, until mac-b counts as gone
+    let w = celld.clone();
+    let held = tokio::spawn(async move { w.wait("c1").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cut = Instant::now();
+    wire.cut.send_replace(true);
+    until_reach(&celld, "mac-b", "unreachable", WAIT).await;
+    assert!(!held.is_finished(), "held while it doesn't answer");
+    let exit = tokio::time::timeout(Duration::from_secs(GONE_AFTER_S) + WAIT, held).await.expect("the wait ends").unwrap().unwrap();
+    let after = cut.elapsed();
+    assert!(after >= Duration::from_secs(GONE_AFTER_S - 3), "not before gone_after: {after:?}");
+    assert_eq!((exit.signal, exit.destroyed), (Some(9), false), "a crash: {exit:?}");
+    assert!(exit.error.as_deref().unwrap_or("").contains("went away"), "{exit:?}");
+    let mb = engine_health(&celld, "mac-b").await;
+    assert_eq!((mb["reach"].as_str(), mb["placed"].as_u64(), mb["fenced"].as_u64()), (Some("gone"), Some(0), Some(2)), "{mb}");
+    assert!(celld.inspect("c1").await.unwrap().is_none(), "fenced: not running here");
+    let listed = running(&celld).await;
+    assert_eq!(listed, ["c2"]);
+    // the stale copy on mac-b still runs there, and is refused here
+    let before = took.lock().unwrap().len();
+    let (_, stale) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", serde_json::json!({ "url": "http://files.fragment.internal:8080/stale" })).await;
+    assert_eq!(stale["status"].as_u64(), Some(403), "{stale}");
+    assert_eq!(took.lock().unwrap().len(), before, "nothing of it reached celld");
+    // woken again: here, once there is room
+    celld.destroy("c2", None).await.unwrap();
+    celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
+
+    // mended: the stale copies are destroyed there first
+    wire.cut.send_replace(false);
+    until_reach(&celld, "mac-b", "up", WAIT).await;
+    for name in ["c1", "c3"] {
+        let (status, info) = raw(&b.engine, "GET", &format!("/v1/containers/{name}"), serde_json::Value::Null).await;
+        assert_eq!((status, info["running"].as_bool(), info["exit"]["destroyed"].as_bool()), (200, Some(false), Some(true)), "{name}: {info}");
+        assert!(info["exit"]["error"].as_str().unwrap_or("").contains("fenced"), "{info}");
+    }
+    let mb = engine_health(&celld, "mac-b").await;
+    assert_eq!((mb["placed"].as_u64(), mb["fenced"].as_u64()), (Some(0), Some(0)), "{mb}");
+    let listed = running(&celld).await;
+    assert_eq!(listed, ["c1"], "the live copy only");
+    assert_eq!(celld.inspect("c1").await.unwrap().unwrap().labels.get("node"), None, "mac-a's, not mac-b's");
+
+    // a placer started again over the same book
+    let again = Placer::new(PlacerConfig { listen: dir.join("p2"), ..config }).unwrap();
+    assert_eq!(again.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
