@@ -952,6 +952,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandcastle-placer"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "sandcastle-egress",
+ "sandcastle-engine",
+ "sandcastle-fake-engine",
+ "sandcastle-node",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
 name = "sandcastle-rootfs"
 version = "0.1.0"
 dependencies = [

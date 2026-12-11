@@ -60,6 +60,13 @@ Three calls work differently from the engine's:
   - It bridges a 101 both ways.
   - The guest sees the host of the URL the platform was asked for, which
     the platform passes in `x-sandcastle-url`.
+  - Asked to upgrade to `sandcastle-tcp` (`connection: upgrade`,
+    `upgrade: sandcastle-tcp`), the node answers 101 once it holds the
+    guest's connection, and the connection is then the guest port's
+    bytes both ways, as `ports.sock` hands them to a client on the
+    engine's own machine. A placer hands that connection to celld as the
+    guest's TCP (docs/placer.md, Ports). On `listen` only: the uplink
+    carries WebSockets alone, and refuses it.
 
 Image loads (`docker save` tars) stay on the engine's own socket. An
 operator loads images on the node; a platform only names them.
@@ -72,11 +79,15 @@ with `x-sandcastle-container`, `-intercept`, `-host` and `-scheme` set.
 These overwrite anything the guest sent under those names. The node
 then:
 
-1. reads the request whole, up to 32 MiB, the engine's own bound;
-2. signs it;
-3. sends it to `<platform>/api/nodes/egress`, with its path in
-   `x-sandcastle-path`;
-4. streams the platform's answer back to the guest.
+1. signs it: a body that declares a length under 1 MiB is read whole
+   and its SHA-256 signed; a larger one, or one of no declared length
+   (chunked), streams as it comes, signed `UNSIGNED-PAYLOAD` in the
+   digest's place (`egress::signed_body`, which the platform reads from
+   the same headers before it reads the body), and the platform bounds it;
+2. sends it to `<platform>/api/nodes/egress`, with its path in
+   `x-sandcastle-path` and the guest's own `Host` in
+   `x-sandcastle-guest-host` (the request's `host` is the platform's);
+3. streams the platform's answer back to the guest.
 
 A WebSocket's upgrade (`connection: upgrade`, `upgrade: websocket`) has
 no body. The node signs it over the empty body and sends it on with its
@@ -290,14 +301,16 @@ bytes, a file on each side), in the header
   its body streams. The platform has already checked who may use the
   port; the node only learns that the platform sent the request.
 - **An intercept** signs
-  `sandcastle-egress-v1\n{method}\n{container}\n{intercept}\n{scheme}\n{host}\n{path}\n{t}\n{sha256(body)}`.
+  `sandcastle-egress-v1\n{method}\n{container}\n{intercept}\n{scheme}\n{host}\n{path}\n{t}\n{sha256(body)}`,
+  or `UNSIGNED-PAYLOAD` in the digest's place for a body that streams
+  (Intercepts).
 
 **Debt:**
 
 - A call's signature replayed inside its window verifies. Fixing this
   needs a nonce cache (the node's and the object's), like the one the
   uplink's dial already has (The uplink, The dial).
-- A guest port's body is not signed.
+- A guest port's body is not signed, nor an intercept's that streams.
 - Both matter only where the network itself is not trusted, and that is
   where TLS goes (Reachability).
 
@@ -309,6 +322,7 @@ network's job:
 | Where the node is | How the platform reaches it |
 |---|---|
 | The platform's own box | `listen` on loopback |
+| Another machine of the platform's | `listen` on the private network the machines share, behind a placer (docs/placer.md) |
 | A LAN or an intranet | a private address, with TLS from the operator's CA in front (`ca_file` covers the node's calls back) |
 | A datacenter | a public address, with TLS in front |
 | Behind NAT, or a network that allows only outbound HTTPS | the uplink: the node dials a WebSocket out to the platform, which serves this same API over it (The uplink) |

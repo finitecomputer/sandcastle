@@ -3,7 +3,7 @@
 # (docs/krun-spike.md, Dependencies).
 [workspace]
 resolver = "2"
-members = ["crates/wire", "crates/vm", "crates/guest", "crates/rootfs", "crates/egress", "crates/engine", "crates/node", "crates/fake-engine", "crates/docker-engine", "crates/docker-relay", "crates/krun-spike"]
+members = ["crates/wire", "crates/vm", "crates/guest", "crates/rootfs", "crates/egress", "crates/engine", "crates/node", "crates/placer", "crates/fake-engine", "crates/docker-engine", "crates/docker-relay", "crates/krun-spike"]
 
 [workspace.package]
 edition = "2021"
@@ -16,6 +16,7 @@ sandcastle-rootfs = { path = "crates/rootfs" }
 sandcastle-egress = { path = "crates/egress" }
 sandcastle-engine = { path = "crates/engine" }
 sandcastle-node = { path = "crates/node" }
+sandcastle-placer = { path = "crates/placer" }
 sandcastle-fake-engine = { path = "crates/fake-engine" }
 sandcastle-docker-engine = { path = "crates/docker-engine" }
 sandcastle-docker-relay = { path = "crates/docker-relay" }

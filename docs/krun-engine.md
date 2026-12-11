@@ -538,7 +538,7 @@ interactive, not an application's start):
 
 | Practice | Here |
 |---|---|
-| Placement on the Durable Object's machine first | The engine is on celld's node; there is no multi-node placement yet |
+| Placement on the Durable Object's machine first | The engine is on celld's node; a placer spreads one platform's computers over several machines by free memory (docs/placer.md) |
 | Restore a prepared VM that is not yet assigned | Not done: each start boots its own (108 ms busybox, 250 ms Hermes); under Future improvements |
 | Reuse networking and filesystem setup; batch repeated work | Partly: the jail is 6 ms, the nft ruleset still spawns `nft` |
 | Don't wait on services the first command doesn't need | Not done for Hermes: its setup helpers and gateway come before its dashboard (steps 2 and 3) |

@@ -16,6 +16,12 @@
 //! - A guest port is a local HTTP and WebSocket echo server, one per
 //!   container and port, made on the first ask. `ports.sock` hands over a
 //!   connected socket to it, as the engine hands one into a VM.
+//! - A memory budget, when it is started with one (`start_with`): its
+//!   health says what it has admitted (`memory_mib`, `memory_mib_max`), and
+//!   a start past it is refused (429), as the engine refuses one; a
+//!   container's memory is freed as it ends. A placer places by it.
+//! - Images are names it holds: `pull` takes a reference, and `images`
+//!   lists what it took (a start takes any image, as before).
 //! - The guest's own requests: `POST /fake/v1/containers/{name}/fetch`
 //!   (this double's own route, which the node never forwards) sends a
 //!   request as the guest would. If one of the container's intercepts
@@ -56,6 +62,8 @@ const GUEST_ECHO_BYTES_MAX: usize = 64 << 20;
 const FETCH_ANSWER_BYTES_MAX: usize = 1 << 20;
 /// Log lines kept per container.
 const LOG_LINES_MAX: usize = 1000;
+/// The next snapshot's number, across the doubles of this process.
+static SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// An echoing exec with no stdin for this long exits (0), as stdin's EOF.
 const EXEC_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -98,6 +106,10 @@ struct Container {
 struct State {
     containers: BTreeMap<String, Container>,
     snapshots: Vec<Snapshot>,
+    /// The memory it admits containers by, when it has a budget.
+    memory_mib_max: Option<u64>,
+    /// The images it holds, by reference: what was pulled.
+    images: std::collections::BTreeSet<String>,
     /// A guest port's echo server, by container and port.
     guests: HashMap<(String, u16), SocketAddr>,
     next: u64,
@@ -110,9 +122,20 @@ pub struct FakeEngine {
     state: Arc<Mutex<State>>,
 }
 
+/// How a double is started: its memory budget, if any.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub memory_mib_max: Option<u64>,
+}
+
 impl FakeEngine {
     /// Binds `engine.sock` and `ports.sock` in `dir` and serves them.
     pub async fn start(dir: &Path) -> std::io::Result<FakeEngine> {
+        FakeEngine::start_with(dir, Options::default()).await
+    }
+
+    /// `start`, with `options`.
+    pub async fn start_with(dir: &Path, options: Options) -> std::io::Result<FakeEngine> {
         std::fs::create_dir_all(dir)?;
         let engine = dir.join("engine.sock");
         let ports = dir.join("ports.sock");
@@ -120,7 +143,7 @@ impl FakeEngine {
         let _ = std::fs::remove_file(&ports);
         let api = tokio::net::UnixListener::bind(&engine)?;
         let handoff = tokio::net::UnixListener::bind(&ports)?;
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State { memory_mib_max: options.memory_mib_max, ..State::default() }));
         let s = state.clone();
         tokio::spawn(async move {
             // Unbounded by design: the double serves for its life.
@@ -177,8 +200,14 @@ async fn route(state: Arc<Mutex<State>>, mut req: Request<Incoming>) -> Response
     eprintln!("sandcastle-fake-engine: {method} {}", req.uri().path());
     match (&method, p.as_slice()) {
         (&Method::GET, ["v1", "health"]) => {
-            let n = state.lock().expect("state").containers.values().filter(|c| c.info.running).count();
-            json(200, &serde_json::json!({ "engine": "sandcastle-fake-engine", "fake": "a lower-rung test double: no VMs, nothing isolated", "vms": n }))
+            let s = state.lock().expect("state");
+            let n = s.containers.values().filter(|c| c.info.running).count();
+            let mut h = serde_json::json!({ "engine": "sandcastle-fake-engine", "fake": "a lower-rung test double: no VMs, nothing isolated", "vms": n });
+            if let Some(max) = s.memory_mib_max {
+                h["memory_mib"] = serde_json::json!(admitted_mib(&s));
+                h["memory_mib_max"] = serde_json::json!(max);
+            }
+            json(200, &h)
         }
         (&Method::GET, ["v1", "containers"]) => json(200, &state.lock().expect("state").containers.values().map(|c| c.info.clone()).collect::<Vec<_>>()),
         (&Method::GET, ["v1", "containers", name]) => match state.lock().expect("state").containers.get(*name) {
@@ -240,6 +269,11 @@ async fn route(state: Arc<Mutex<State>>, mut req: Request<Incoming>) -> Response
             };
             json(200, &exit)
         }
+        // the engine's balloon reclaim: nothing to give back in a double
+        (&Method::POST, ["v1", "containers", name, "reclaim"]) => match state.lock().expect("state").containers.get(*name) {
+            Some(c) if c.info.running => json(200, &serde_json::json!({ "freeKibBefore": 0, "freeKibAfter": 0 })),
+            _ => error(404, "not_found", &format!("no container {name} running")),
+        },
         (&Method::GET, ["v1", "containers", name, "logs"]) => match state.lock().expect("state").containers.get(*name) {
             Some(c) => json(200, &serde_json::json!({ "stdout": c.log.join("\n"), "stderr": "" })),
             None => error(404, "not_found", &format!("no container {name}")),
@@ -269,9 +303,11 @@ async fn route(state: Arc<Mutex<State>>, mut req: Request<Incoming>) -> Response
             };
             let mut s = state.lock().expect("state");
             let Some(image) = s.containers.get(&name).filter(|c| c.info.running).map(|c| c.info.image.clone()) else { return error(404, "not_found", &format!("no container {name} running")) };
-            s.next += 1;
+            // unique across the doubles of one process, as the engine's
+            // random ids are across engines (a placer keeps them apart)
+            let id = SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let at = now_ms();
-            let snap = Snapshot { id: format!("fake-snapshot-{}", s.next), size: 0, name: r.name, image, created_at_ms: at, expires_at_ms: at + api::SNAPSHOT_TTL_S * 1000 };
+            let snap = Snapshot { id: format!("fake-snapshot-{}-{id}", std::process::id()), size: 0, name: r.name, image, created_at_ms: at, expires_at_ms: at + api::SNAPSHOT_TTL_S * 1000 };
             s.snapshots.push(snap.clone());
             json(201, &snap)
         }
@@ -285,9 +321,16 @@ async fn route(state: Arc<Mutex<State>>, mut req: Request<Incoming>) -> Response
             }
             empty(204)
         }
-        (&Method::GET, ["v1", "images"]) => json(200, &serde_json::json!([])),
+        (&Method::GET, ["v1", "images"]) => {
+            let held: Vec<serde_json::Value> = state.lock().expect("state").images.iter().map(|r| serde_json::json!({ "reference": r })).collect();
+            json(200, &held)
+        }
         (&Method::POST, ["v1", "images", "pull"]) => match read_json::<serde_json::Value>(req).await {
-            Ok(v) => json(200, &serde_json::json!({ "reference": v["reference"], "fake": true })),
+            Ok(v) => {
+                let Some(reference) = v["reference"].as_str() else { return error(400, "invalid", "{\"reference\": ...}") };
+                state.lock().expect("state").images.insert(reference.to_string());
+                json(200, &serde_json::json!({ "reference": reference, "digest": format!("sha256:{}", "f".repeat(64)), "fake": true }))
+            }
             Err(e) => error(400, "invalid", &e),
         },
         (&Method::POST, ["v1", "containers", name, "exec"]) => {
@@ -347,6 +390,12 @@ fn start_container(state: &Mutex<State>, name: &str, start: StartRequest) -> Res
     if s.containers.get(name).is_some_and(|c| c.info.running) {
         return error(409, "conflict", &format!("{name} is running"));
     }
+    if let Some(max) = s.memory_mib_max {
+        let admitted = admitted_mib(&s);
+        if admitted + resources.memory_mib as u64 > max {
+            return error(429, "exhausted", &format!("the node's memory for VMs is spent ({admitted} of {max} MiB)"));
+        }
+    }
     let image = match (&start.image, &start.container_snapshot) {
         (Some(i), _) => i.clone(),
         (None, Some(snap)) => match s.snapshots.iter().find(|x| x.id == snap.id) {
@@ -379,6 +428,11 @@ fn start_container(state: &Mutex<State>, name: &str, start: StartRequest) -> Res
     let mut v = serde_json::to_value(&info).expect("serializes");
     v["timings"] = serde_json::json!({});
     json(201, &v)
+}
+
+/// The memory of the containers running now, as the engine admits them.
+fn admitted_mib(s: &State) -> u64 {
+    s.containers.values().filter(|c| c.info.running).map(|c| c.info.resources.memory_mib as u64).sum()
 }
 
 /// Ends a running container with `exit`; answers how it ended (its first
@@ -430,11 +484,16 @@ where
             }
             let mut d = Decoder::default();
             let mut buf = vec![0u8; 64 << 10];
-            // Bounded by stdin: its EOF, a signal, the client leaving, or
-            // EXEC_IDLE without any.
+            // Bounded by stdin: its EOF (an empty frame, or the client's
+            // write side shut, as the engine reads either), a signal, the
+            // client leaving, or EXEC_IDLE without any.
             'read: loop {
                 let n = match tokio::time::timeout(EXEC_IDLE, r.read(&mut buf)).await {
-                    Ok(Ok(0) | Err(_)) => break,
+                    Ok(Ok(0)) => {
+                        let _ = w.write_all(&exited(0)).await;
+                        break;
+                    }
+                    Ok(Err(_)) => break,
                     Ok(Ok(n)) => n,
                     Err(_) => {
                         let _ = w.write_all(&exited(0)).await;
@@ -638,7 +697,9 @@ async fn guest_fetch(state: &Mutex<State>, name: &str, ask: GuestFetch) -> Respo
         let s = tokio::net::UnixStream::connect(&handler).await.map_err(|e| format!("the handler at {}: {e}", handler.display()))?;
         let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.map_err(|e| e.to_string())?;
         tokio::spawn(conn);
-        let mut req = Request::builder().method(ask.method.as_str()).uri(path.as_str()).header("host", host.as_str());
+        // as an HTTP client sends it: the port too, when not the scheme's
+        let host_header = if port == scheme.port() { host.clone() } else { format!("{host}:{port}") };
+        let mut req = Request::builder().method(ask.method.as_str()).uri(path.as_str()).header("host", host_header.as_str());
         for (k, v) in &ask.headers {
             req = req.header(k.as_str(), v.as_str());
         }

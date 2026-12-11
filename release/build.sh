@@ -8,7 +8,7 @@
 #
 # Writes into <out-dir>, each with its `.sha256` (as `sha256sum -c` reads it):
 #   sandcastle-<version>-linux-<arch>.tar.gz, everything the engine needs:
-#     bin/  sandcastle-engine, -vm, -node, -krun-spike (glibc), -guest (static musl)
+#     bin/  sandcastle-engine, -vm, -node, -placer, -krun-spike (glibc), -guest (static musl)
 #     lib/  libkrun.so (LIBKRUN_REV), libkrunfw.so.5 (LIBKRUNFW_REV, its
 #           kernel tarball seeded and checked: the Makefile's own download
 #           is unchecked)
@@ -57,7 +57,7 @@ musl_libc=$(rustc "+$RUST_VERSION" --print sysroot)/lib/rustlib/$musl/lib/self-c
 strings "$musl_libc" | grep -Fx "$MUSL_VERSION" >/dev/null || { echo "Rust $RUST_VERSION's $musl links a musl other than $MUSL_VERSION: update release/licenses" >&2; exit 1; }
 
 # sandcastle, this checkout
-(cd "$root" && cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-krun-spike)
+(cd "$root" && cargo build --release --locked -p sandcastle-engine -p sandcastle-vm -p sandcastle-node -p sandcastle-placer -p sandcastle-krun-spike)
 (cd "$root" && cargo build --release --locked -p sandcastle-guest --target "$musl")
 
 # libkrun at its pin
@@ -105,7 +105,7 @@ pack() { # <dir> <tarball>: SHA256SUMS of its files, then a reproducible tarball
 s=$work/stage/sandcastle-$version-linux-$arch
 src_name=libkrunfw-$LIBKRUNFW_VERSION-source.tar.gz
 rm -rf "$s"; mkdir -p "$s/bin" "$s/lib" "$s/licenses"
-install -m 0755 "$root"/target/release/{sandcastle-engine,sandcastle-vm,sandcastle-node,sandcastle-krun-spike} "$s/bin/"
+install -m 0755 "$root"/target/release/{sandcastle-engine,sandcastle-vm,sandcastle-node,sandcastle-placer,sandcastle-krun-spike} "$s/bin/"
 install -m 0755 "$root/target/$musl/release/sandcastle-guest" "$s/bin/"
 install -m 0755 "$work/libkrun/target/release/libkrun.so" "$s/lib/libkrun.so"
 install -m 0755 "$fwlib" "$s/lib/libkrunfw.so.5"
@@ -137,7 +137,7 @@ NOTE
 { echo "sandcastle $(git -C "$root" rev-parse HEAD) ($version)"
   echo "libkrun $LIBKRUN_REV (features ffi,blk,net)"
   echo "libkrunfw $LIBKRUNFW_VERSION $LIBKRUNFW_REV, kernel $KERNEL_TARBALL (sha256 $KERNEL_SHA256)"
-  echo "needs: glibc >= $(glibc_needed "$s"/bin/sandcastle-{engine,vm,node,krun-spike} "$s/lib/libkrun.so" | sed 's/GLIBC_//')"
+  echo "needs: glibc >= $(glibc_needed "$s"/bin/sandcastle-{engine,vm,node,placer,krun-spike} "$s/lib/libkrun.so" | sed 's/GLIBC_//')"
   built_on; } > "$s/BUILDINFO"
 pack "$s" "sandcastle-$version-linux-$arch.tar.gz"
 
