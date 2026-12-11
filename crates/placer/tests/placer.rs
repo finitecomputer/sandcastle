@@ -46,6 +46,8 @@ struct Wire {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
     hold: tokio::sync::watch::Sender<Option<&'static str>>,
+    /// Connections held so far.
+    holds: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Wire {
@@ -54,6 +56,8 @@ impl Wire {
         let addr = listener.local_addr().unwrap();
         let (cut, rx) = tokio::sync::watch::channel(false);
         let (hold, held) = tokio::sync::watch::channel(None::<&'static str>);
+        let holds = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = holds.clone();
         tokio::spawn(async move {
             // Unbounded by design: the test's life.
             loop {
@@ -61,7 +65,7 @@ impl Wire {
                 if *rx.borrow() {
                     continue;
                 }
-                let (mut rx, mut held) = (rx.clone(), held.clone());
+                let (mut rx, mut held, counted) = (rx.clone(), held.clone(), counted.clone());
                 tokio::spawn(async move {
                     // a request's head comes first, in one read here
                     let mut first = vec![0u8; 4096];
@@ -69,6 +73,7 @@ impl Wire {
                     first.truncate(n);
                     let needle = *held.borrow();
                     if needle.is_some_and(|h| String::from_utf8_lossy(&first).contains(h)) {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         tokio::select! {
                             _ = held.wait_for(|h| h.is_none()) => {}
                             _ = rx.wait_for(|cut| *cut) => return,
@@ -85,7 +90,7 @@ impl Wire {
                 });
             }
         });
-        Wire { addr, cut, hold }
+        Wire { addr, cut, hold, holds }
     }
 }
 
@@ -434,15 +439,19 @@ async fn places_across_machines_and_survives_one_that_goes() {
 }
 
 // Goal: a start the placer sends to a machine is in its book before
-// that machine answers, so neither a lost answer nor the placer's own
-// restart leaves a copy it doesn't know of:
+// that machine answers, and stays there until that machine answers about
+// it, so neither a lost answer nor the placer's own restart leaves two
+// copies, or one it doesn't know of:
 // - valid: while a start waits on mac-b, the book already places it there;
-//   when the answer is lost, it starts here instead, placed here;
+// - invalid: its answer lost, the start fails (502) and is tried nowhere
+//   else; the copy it made there after all is the booked one, kept, and a
+//   start again is mac-b's to refuse (409);
 // - restart: a placer started over a book that places a computer on a
 //   machine that doesn't answer refuses to start it anywhere else (503),
 //   and its destroy answers destroyed;
 // - replay: once that machine answers, a copy the book places there is
-//   kept, and one it no longer places is a stray, destroyed.
+//   kept, one it no longer places is a stray, destroyed, and a start it
+//   booked there that never arrived is sent there again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_is_booked_before_it_is_sent() {
     let dir = scratch("book");
@@ -486,11 +495,24 @@ async fn a_start_is_booked_before_it_is_sent() {
     }
     let booked = placer.read(|bk| bk.placement("slow").cloned()).unwrap();
     assert_eq!((booked.engine.as_str(), booked.started_at_ms, slow.is_finished()), ("mac-b", 0, false), "booked, unanswered");
-    // its answer lost: here instead
+    // its answer lost: failed, tried nowhere else, still booked there
     wire.cut.send_replace(true);
     wire.hold.send_replace(None);
-    tokio::time::timeout(WAIT, slow).await.expect("the start ends").unwrap().unwrap();
-    assert_eq!(placer.read(|bk| bk.engine_of("slow").map(str::to_string)).as_deref(), Some("mac-a"));
+    let lost = tokio::time::timeout(WAIT, slow).await.expect("the start ends").unwrap().unwrap_err();
+    assert_eq!(lost.status(), Some(502), "{lost}");
+    let booked = placer.read(|bk| bk.placement("slow").map(|p| (p.engine.clone(), p.started_at_ms)));
+    assert_eq!(booked, Some(("mac-b".to_string(), 0)), "booked until mac-b answers about it");
+    assert_eq!(raw(&a.engine, "GET", "/v1/containers/slow", serde_json::Value::Null).await.0, 404, "not started here");
+    // it started there after all (a start the engine took before the cut)
+    let (status, _) = raw(&b.engine, "POST", "/v1/containers/slow/start", serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
+    assert!(status < 300, "{status}");
+    wire.cut.send_replace(false);
+    until_reach(&celld, "mac-b", "up", WAIT).await;
+    let again = celld.start("slow", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
+    assert_eq!(again.status(), Some(409), "mac-b's to refuse: {again}");
+    assert_eq!(placer.read(|bk| bk.engine_of("slow").map(str::to_string)).as_deref(), Some("mac-b"), "the copy there is the booked one");
+    assert_eq!(running(&celld).await, ["slow"], "kept, not a stray");
+    wire.cut.send_replace(true);
     drop(placer);
     first.shutdown_background();
 
@@ -504,6 +526,7 @@ async fn a_start_is_booked_before_it_is_sent() {
     let (mut book, _) = sandcastle_placer::Book::load(&config.state_dir, &known).unwrap();
     book.place("kept", "mac-b", None, 0).unwrap();
     book.place("mid", "mac-b", None, 0).unwrap();
+    book.place("unsent", "mac-b", None, 0).unwrap();
     book.save(&config.state_dir).unwrap();
     let second = runtime();
     let (placer, celld) = serve(&PlacerConfig { listen: dir.join("p2"), ..config.clone() }, &second, std::net::TcpListener::bind(egress_addr).unwrap());
@@ -527,7 +550,36 @@ async fn a_start_is_booked_before_it_is_sent() {
     assert!(mid["exit"]["error"].as_str().unwrap_or("").contains("stray"), "{mid}");
     let (_, kept) = raw(&b.engine, "GET", "/v1/containers/kept", serde_json::Value::Null).await;
     assert_eq!(kept["running"].as_bool(), Some(true), "{kept}");
-    assert_eq!(running(&celld).await, ["slow", "kept"]);
+    // booked there, not there yet: sent there alone; the booked start
+    // lands first (as one mid-start would), so mac-b refuses this one
+    // (409), and the copy there is the booked one, kept
+    let holds = wire.holds.load(std::sync::atomic::Ordering::SeqCst);
+    wire.hold.send_replace(Some("/v1/containers/unsent/start"));
+    let c = celld.clone();
+    let h = handler.clone();
+    let unsent = tokio::spawn(async move { c.start("unsent", &start_of(PINNED, "basic", &h), true).await });
+    let since = Instant::now();
+    while wire.holds.load(std::sync::atomic::Ordering::SeqCst) == holds {
+        assert!(since.elapsed() < WAIT, "never sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, _) = raw(&b.engine, "POST", "/v1/containers/unsent/start", serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
+    assert!(status < 300, "{status}");
+    wire.hold.send_replace(None);
+    let refused = tokio::time::timeout(WAIT, unsent).await.expect("the start ends").unwrap().unwrap_err();
+    assert_eq!(refused.status(), Some(409), "{refused}");
+    assert_eq!(placer.read(|bk| bk.engine_of("unsent").map(str::to_string)).as_deref(), Some("mac-b"), "still booked there");
+    let mut listed = running(&celld).await;
+    listed.sort();
+    assert_eq!(listed, ["kept", "slow", "unsent"]);
+    // and the next probe keeps it: three changes of mac-b's status hold a
+    // whole probe (its health, then its reconcile) begun after this
+    let mut status = placer.engine("mac-b").unwrap().status.subscribe();
+    for _ in 0..3 {
+        tokio::time::timeout(WAIT, status.changed()).await.expect("probed again").unwrap();
+    }
+    let (_, unsent) = raw(&b.engine, "GET", "/v1/containers/unsent", serde_json::Value::Null).await;
+    assert_eq!(unsent["running"].as_bool(), Some(true), "not destroyed as a stray: {unsent}");
     drop(placer);
     second.shutdown_background();
     let _ = std::fs::remove_dir_all(&dir);

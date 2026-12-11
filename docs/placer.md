@@ -73,7 +73,9 @@ bytes on another machine.
 A container that runs is its engine's: a start of one that runs goes to
 that engine, which refuses it (409). A container placed on another
 machine that doesn't answer is refused (503) until that machine answers
-or counts as gone.
+or counts as gone. A start that goes unanswered (502) stays placed
+there, and is tried nowhere else: the next start asks that engine alone,
+which either holds the copy it made (409, the placed one) or starts it.
 
 ## The book
 
@@ -83,9 +85,10 @@ the only authority on it:
 
 - each container's engine, and the handler its start named for its
   intercepts. A start is written to the book **before** the engine is
-  asked, and its placement ends if the engine refuses it or doesn't
-  answer. So no start, answered or not, and no restart of the placer,
-  leaves a copy the book doesn't know of;
+  asked; its placement ends if the engine refuses it, and stands while
+  the engine doesn't answer, until it says whether it took the start. So
+  no start, answered or not, and no restart of the placer, leaves a copy
+  the book doesn't know of, or two;
 - the engines whose running containers the book has taken in: on each
   engine's first answer, a running container the book places nowhere
   (one from before the placer) is placed there. A placer installed in
@@ -94,8 +97,8 @@ the only authority on it:
 
 Any other copy an engine runs is a **stray**: one the book places on
 another engine, or (once that engine is taken in) nowhere. Strays come
-from a start that went unanswered, from a destroy while the machine
-didn't answer, and from a machine that went away and came back. A stray
+from a destroy while the machine didn't answer, and from a machine that
+went away and came back (a start it took as it went among them). A stray
 is never listed, located or inspected, its intercepts and ports are
 refused, and it is destroyed at that engine's next probe (each name under
 its lock, so a start or destroy of the same name never crosses it).
@@ -243,11 +246,14 @@ computers' placements ended, the stale copy's intercept refused; a
 computer woken again starts here; the relay mended: the stale copies
 destroyed there as strays before it is up; a placer started again over
 the same book. A second test holds a start's connection to the other
-machine: the book places it there before any answer; the answer lost, it
-starts here. A placer restarted over a book that places a computer on a
-machine that doesn't answer refuses to start it elsewhere (503), and
-once that machine answers its strays are destroyed and what the book
-places there is kept.
+machine: the book places it there before any answer; the answer lost,
+the start fails and is tried nowhere else, and the copy it made there
+after all is the placed one (a start again: 409). A placer restarted
+over a book that places a computer on a machine that doesn't answer
+refuses to start it elsewhere (503); once that machine answers its
+strays are destroyed, what the book places there is kept, and a start
+placed there that never arrived is sent there alone (the copy that
+landed first is kept, and its next probe keeps it).
 
 ## Not done
 

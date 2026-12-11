@@ -182,14 +182,15 @@ impl Book {
         names
     }
 
-    /// `engine`'s running containers taken in, on its first answer: each
-    /// the book places nowhere is placed there. Those it can't place (the
-    /// book is full) are returned; they are strays like any other.
-    pub fn adopt(&mut self, engine: &str, running: &[String]) -> Vec<String> {
+    /// `engine`'s running containers taken in, on its first answer, each
+    /// with when it started there: each the book places nowhere is placed
+    /// there. Those it can't place (the book is full) are returned; they
+    /// are strays like any other.
+    pub fn adopt(&mut self, engine: &str, running: &[(String, u64)]) -> Vec<String> {
         let mut left = vec![];
         if self.adopted.insert(engine.to_string()) {
-            for name in running {
-                if self.engine_of(name).is_none() && self.place(name, engine, None, 0).is_err() {
+            for (name, started_at_ms) in running {
+                if self.engine_of(name).is_none() && self.place(name, engine, None, *started_at_ms).is_err() {
                     left.push(name.clone());
                 }
             }
@@ -320,20 +321,22 @@ mod tests {
         let mut b = Book::default();
         b.place("elsewhere", "b", None, 5).unwrap();
         let running: Vec<String> = ["found", "elsewhere"].iter().map(|s| s.to_string()).collect();
+        let listed: Vec<(String, u64)> = running.iter().map(|n| (n.clone(), 7)).collect();
         assert!(b.counts_on("found", "a", true), "not yet taken in: it counts");
         assert_eq!(b.strays("a", &running), ["elsewhere"], "before it is taken in, only a copy placed elsewhere is a stray");
-        assert_eq!(b.adopt("a", &running), Vec::<String>::new());
+        assert_eq!(b.adopt("a", &listed), Vec::<String>::new());
         assert_eq!((b.engine_of("found"), b.engine_of("elsewhere")), (Some("a"), Some("b")), "placed nowhere: taken in; placed elsewhere: not");
+        assert_eq!(b.placement("found").unwrap().started_at_ms, 7, "taken in as the run it is, not as a start unanswered");
         assert_eq!(b.strays("a", &running), ["elsewhere"]);
         let after = b.clone();
         b.forget("found", "a");
-        assert_eq!(b.adopt("a", &running), Vec::<String>::new());
+        assert_eq!(b.adopt("a", &listed), Vec::<String>::new());
         assert_eq!(b.engine_of("found"), None, "taken in once: a forgotten copy is not taken in again");
         assert_eq!(b.strays("a", &running), ["found", "elsewhere"]);
         assert!(b.counts_on("found", "a", false), "an ended copy placed nowhere counts, for its wait");
         assert!(!b.counts_on("elsewhere", "a", false), "placed elsewhere: it doesn't, ended or not");
         let mut c = after.clone();
-        c.adopt("a", &running);
+        c.adopt("a", &listed);
         assert_eq!(c, after, "replayed: no change");
         b.note_snapshot("s-old", "a");
         b.note_snapshot("s-b", "b");
@@ -381,7 +384,7 @@ mod tests {
         }
         assert_eq!(b.place("one-more", "a", None, 0), Err(BookError::Full));
         b.place("c0", "b", None, 1).unwrap();
-        assert_eq!(b.adopt("b", &["c1".into(), "new".into()]), ["new"]);
+        assert_eq!(b.adopt("b", &[("c1".into(), 1), ("new".into(), 1)]), ["new"]);
         assert_eq!(b.strays("b", &["new".into()]), ["new"]);
     }
 }

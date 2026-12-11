@@ -4,7 +4,8 @@
 //!
 //! - `start` chooses the engine (`book::choose`), pulling a pinned image
 //!   onto one that lacks it, and places the container there before it
-//!   asks; a refusal for room (429), or no answer, moves on to the next;
+//!   asks; a refusal for room (429) moves on to the next. No answer keeps
+//!   it placed there, and the next start asks that engine alone;
 //! - `wait` on another machine is held through a dropped connection, and
 //!   ends when the book no longer places that run there: as a crash
 //!   (`signal: 9`) when that machine counts as gone;
@@ -288,8 +289,13 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
     let _g = p.lock_name(name).await;
     // where it runs, or ran: running, it is that engine's to refuse
     let mut last = None;
-    if let Some(on) = p.read(|b| b.engine_of(name).map(str::to_string)) {
-        let e = p.engine(&on).expect("the book names configured engines");
+    // A start booked there that never answered: whether that engine took
+    // it, only it can say (it refuses a second start of a name it holds,
+    // even mid-start), so it alone is asked. A booking stands until its
+    // engine answers about it.
+    let mut pending = None;
+    if let Some(run) = p.read(|b| b.placement(name).cloned()) {
+        let e = p.engine(&run.engine).expect("the book names configured engines");
         if !e.local() && e.reach() != Reach::Up {
             return error(
                 503,
@@ -305,6 +311,7 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
                 }
             }
             Ok(_) => last = Some(e.id.clone()),
+            Err(err) if err.status() == Some(404) && run.started_at_ms == 0 => pending = Some(e),
             Err(err) if err.status() == Some(404) => {
                 p.write(|b| b.forget(name, &e.id));
                 last = Some(e.id.clone());
@@ -312,7 +319,9 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
             Err(err) => return refused(err, e),
         }
     }
-    let engines: Vec<&Engine> = if let Some(snap) = &spec.container_snapshot {
+    let engines: Vec<&Engine> = if let Some(e) = pending {
+        vec![e]
+    } else if let Some(snap) = &spec.container_snapshot {
         match snapshot_owner(p, &snap.id).await {
             Ok(e) => vec![e],
             Err(r) => return *r,
@@ -366,20 +375,29 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
                 refusal = Some(unanswered(e, "it went away while the start was under way"));
             }
             Ok((s, b)) => {
-                p.write(|bk| bk.forget(name, &e.id));
+                // refused; but the start still `pending` there holds it
+                // (409), and the copy it makes is the booked one
+                if !(s == 409 && pending.is_some()) {
+                    p.write(|bk| bk.forget(name, &e.id));
+                }
                 if s != 429 {
                     return answer(s, b);
                 }
                 refusal = Some(answer(429, b));
             }
             Err(Unanswered(err)) => {
-                // it may start there yet: placed elsewhere, or nowhere, it
-                // is a stray there, destroyed once that engine answers
+                // it may start there yet, so it stays booked there and is
+                // tried nowhere else: the next start asks that engine (or,
+                // once its machine counts as gone, goes elsewhere)
                 eprintln!("sandcastle-placer: {name}: starting it on {}: {err}", e.id);
-                p.write(|bk| bk.forget(name, &e.id));
-                refusal = Some(unanswered(e, &err));
+                return unanswered(e, &err);
             }
         }
+    }
+    // the engine a start was pending on refused it, or can't take this
+    // one: it holds no copy, and the next start goes as any other
+    if let Some(e) = pending {
+        p.write(|bk| bk.forget(name, &e.id));
     }
     refusal.unwrap_or_else(|| error(429, "exhausted", &format!("sandcastle-placer: no engine that answers can take {name}")))
 }
@@ -441,7 +459,19 @@ async fn wait(p: &Arc<Placer>, name: &str) -> Response<Body> {
         };
     }
     let mut status = e.status.subscribe();
-    let still = || p.read(|b| b.placement(name).is_some_and(|now| now.engine == run.engine && now.started_at_ms == run.started_at_ms));
+    // still this run: on its engine, started when it was; one caught
+    // mid-start (0) is the run its start's answer names
+    let mut run = run;
+    let mut still = || {
+        p.read(|b| match b.placement(name) {
+            Some(now) if now.engine == run.engine && run.started_at_ms == 0 => {
+                run.started_at_ms = now.started_at_ms;
+                true
+            }
+            Some(now) => now.engine == run.engine && now.started_at_ms == run.started_at_ms,
+            None => false,
+        })
+    };
     // Bounded by the run, or by its machine counting as gone (`gone_after`),
     // which ends its placement.
     loop {

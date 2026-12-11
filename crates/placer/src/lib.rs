@@ -184,14 +184,15 @@ impl Placer {
     /// again (`returning`), its snapshots are the ones it lists.
     pub async fn reconcile(self: &Arc<Self>, e: &Engine, returning: bool) -> Result<(), String> {
         let listed: Vec<sandcastle_engine::Info> = e.json(Method::GET, "/v1/containers", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its containers: {err}"))?;
-        let running: Vec<String> = listed.into_iter().filter(|i| i.running).map(|i| i.name).collect();
+        let listed: Vec<(String, u64)> = listed.into_iter().filter(|i| i.running).map(|i| (i.name, i.started_at_ms)).collect();
+        let running: Vec<String> = listed.iter().map(|(n, _)| n.clone()).collect();
         if returning {
             let snapshots: Vec<sandcastle_engine::Snapshot> = e.json(Method::GET, "/v1/snapshots", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its snapshots: {err}"))?;
             let ids: Vec<String> = snapshots.into_iter().map(|s| s.id).collect();
             self.write(|b| b.set_snapshots(&e.id, &ids));
         }
         if !self.read(|b| b.adopted.contains(&e.id)) {
-            let left = self.write(|b| b.adopt(&e.id, &running));
+            let left = self.write(|b| b.adopt(&e.id, &listed));
             if !left.is_empty() {
                 eprintln!("sandcastle-placer: {}: the book is full; not taken in, so destroyed: {}", e.id, left.join(", "));
             }
