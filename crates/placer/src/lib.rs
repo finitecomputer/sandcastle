@@ -5,11 +5,13 @@
 //! with the most room, this machine's own or another's through its
 //! sandcastle-node, and sends every later call for it to that engine.
 //!
-//! Where each container runs is the book's (`book`). A machine that stops
-//! answering for `gone_after` counts as gone: its containers are fenced,
-//! their held `wait`s end as a crash (so the platform starts them again,
-//! elsewhere, from their saves), and when it answers again they are
-//! destroyed there before anything else of them is believed.
+//! Where each container runs is the book's (`book`), and the book alone:
+//! a copy an engine runs that the book doesn't place there is a stray,
+//! never shown to the platform and destroyed at that engine's next probe.
+//! A machine that stops answering for `gone_after` counts as gone: its
+//! placements end, their held `wait`s end as a crash (so the platform
+//! starts them again, elsewhere, from their saves), and when it answers
+//! again its copies are strays.
 //!
 //! The placer holds no privilege: it reaches this machine's engine through
 //! its sockets, the others through their nodes, and serves its own sockets
@@ -40,8 +42,10 @@ pub struct Placer {
     /// The engines, in the configuration's order.
     pub engines: Vec<Engine>,
     book: Mutex<Book>,
+    /// Told of each change to the book, so a held `wait` looks again.
+    pub(crate) changes: tokio::sync::watch::Sender<()>,
     /// One lock per container name a call is changing: a start, a destroy
-    /// and a fence's destroy of one name never cross.
+    /// and a stray's destroy of one name never cross.
     names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Image pulls to other machines under way: (engine, reference).
     pub(crate) pulls: Mutex<BTreeSet<(String, String)>>,
@@ -100,7 +104,14 @@ impl Placer {
         for d in dropped {
             eprintln!("sandcastle-placer: the book's {d}: that engine is no longer configured, so it is forgotten");
         }
-        Ok(Placer { config, engines, book: Mutex::new(book), names: Mutex::new(HashMap::new()), pulls: Mutex::new(BTreeSet::new()) })
+        Ok(Placer {
+            config,
+            engines,
+            book: Mutex::new(book),
+            changes: tokio::sync::watch::channel(()).0,
+            names: Mutex::new(HashMap::new()),
+            pulls: Mutex::new(BTreeSet::new()),
+        })
     }
 
     pub fn engine(&self, id: &str) -> Option<&Engine> {
@@ -117,45 +128,48 @@ impl Placer {
     }
 
     /// Changes the book, and writes it. A book that can't be written stays
-    /// right in memory; the next change writes it again, and what the
-    /// engines list corrects one read after a restart (`Book::reconcile`).
+    /// right in memory; the next change writes it again.
     pub fn write<R>(&self, f: impl FnOnce(&mut Book) -> R) -> R {
         let mut b = self.book.lock().expect("never poisoned");
         let r = f(&mut b);
         if let Err(e) = b.save(&self.config.state_dir) {
             eprintln!("sandcastle-placer: writing the book to {}: {e}", self.config.state_dir.display());
         }
+        drop(b);
+        self.changes.send_replace(());
         r
     }
 
+    /// `name`'s lock, waited for. The guard exists before the wait, so a
+    /// call dropped while it waits still leaves the map as it found it.
     pub async fn lock_name(self: &Arc<Self>, name: &str) -> NameGuard {
         let m = self.names.lock().expect("never poisoned").entry(name.to_string()).or_default().clone();
-        let guard = m.lock_owned().await;
-        NameGuard { placer: self.clone(), name: name.to_string(), guard: Some(guard) }
+        let mut g = NameGuard { placer: self.clone(), name: name.to_string(), guard: None };
+        g.guard = Some(m.lock_owned().await);
+        g
     }
 
-    /// The engine `name` runs on: the book's, or else the first engine
-    /// that answers for it, not fenced there (a container from before the
-    /// placer, or a book lost), which the book then places it on.
+    /// `name`'s lock, if no call holds it now.
+    pub fn try_lock_name(self: &Arc<Self>, name: &str) -> Option<NameGuard> {
+        let m = self.names.lock().expect("never poisoned").entry(name.to_string()).or_default().clone();
+        let mut g = NameGuard { placer: self.clone(), name: name.to_string(), guard: None };
+        g.guard = Some(m.try_lock_owned().ok()?);
+        Some(g)
+    }
+
+    /// The engine `name` runs on: the book's. A name the book places
+    /// nowhere is found only as an end an answering engine keeps (a
+    /// container that ended before the placer, or was destroyed), for its
+    /// `wait` and `inspect`; a running copy the book doesn't place is a
+    /// stray, and never found. Reads the book; never writes it.
     pub async fn locate(&self, name: &str) -> Option<&Engine> {
         if let Some(id) = self.read(|b| b.engine_of(name).map(str::to_string)) {
             return self.engine(&id);
         }
-        for e in &self.engines {
-            if e.reach() != Reach::Up || self.read(|b| b.is_fenced_on(name, &e.id)) {
-                continue;
-            }
+        for e in self.engines.iter().filter(|e| e.local() || e.reach() == Reach::Up) {
             let info: Result<sandcastle_engine::Info, CallError> = e.json(Method::GET, &format!("/v1/containers/{name}"), None, Some(watch::PROBE_WAIT)).await;
             if let Ok(info) = info {
-                let placed = self.write(|b| {
-                    // a start may have placed it meanwhile: that stands
-                    if b.engine_of(name).is_none() && !b.is_fenced_on(name, &e.id) {
-                        b.place(name, &e.id, None, info.started_at_ms).is_ok()
-                    } else {
-                        b.engine_of(name) == Some(e.id.as_str())
-                    }
-                });
-                if placed {
+                if self.read(|b| b.counts_on(name, &e.id, info.running)) {
                     return Some(e);
                 }
             }
@@ -163,45 +177,37 @@ impl Placer {
         None
     }
 
-    /// Destroys what is fenced on `e`, now that it answers. Each name under
-    /// its lock, its fence looked at again under it: a start that placed
-    /// it there meanwhile lifted it. A destroy refused or unanswered leaves
-    /// the fence for the next probe.
-    pub async fn apply_fences(self: &Arc<Self>, e: &Engine) {
-        for name in self.read(|b| b.fenced_on(&e.id)) {
-            let _g = self.lock_name(&name).await;
-            if self.read(|b| b.is_fenced_on(&name, &e.id)) {
-                self.destroy_fenced(&name, e).await;
-            }
-        }
-    }
-
-    /// Destroys `name` on `e`, where it is fenced; its lock is the
-    /// caller's. Whether the fence is lifted: destroyed, or not there.
-    pub(crate) async fn destroy_fenced(&self, name: &str, e: &Engine) -> bool {
-        let why = serde_json::json!({ "error": "sandcastle-placer: fenced, since it runs elsewhere or its machine went away" });
-        match e.json::<serde_json::Value>(Method::POST, &format!("/v1/containers/{name}/destroy"), Some(why), Some(watch::CALL_WAIT)).await {
-            Ok(_) => eprintln!("sandcastle-placer: {name}: destroyed on {}, where it was fenced", e.id),
-            Err(err) if err.status() == Some(404) => {}
-            Err(err) => {
-                eprintln!("sandcastle-placer: {name}: destroying it on {}, where it is fenced: {err}", e.id);
-                return false;
-            }
-        }
-        self.write(|b| b.unfence(name, &e.id));
-        true
-    }
-
-    /// Sets what `e` lists against the book (`Book::reconcile`), then
-    /// destroys what is fenced there. Before any of it is believed: an
-    /// engine answering again is only a candidate once this is done.
-    pub async fn reconcile(self: &Arc<Self>, e: &Engine) -> Result<(), String> {
+    /// Sets what `e` runs against the book: on its first answer, takes in
+    /// what runs there; then destroys its strays, each under its name's
+    /// lock, looked at again under it (a call that holds the lock is
+    /// changing that name; the next probe looks again). When it answers
+    /// again (`returning`), its snapshots are the ones it lists.
+    pub async fn reconcile(self: &Arc<Self>, e: &Engine, returning: bool) -> Result<(), String> {
         let listed: Vec<sandcastle_engine::Info> = e.json(Method::GET, "/v1/containers", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its containers: {err}"))?;
-        let snapshots: Vec<sandcastle_engine::Snapshot> = e.json(Method::GET, "/v1/snapshots", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its snapshots: {err}"))?;
-        let listed: Vec<(String, u64, bool)> = listed.into_iter().map(|i| (i.name, i.started_at_ms, i.running)).collect();
-        let snapshots: Vec<String> = snapshots.into_iter().map(|s| s.id).collect();
-        self.write(|b| b.reconcile(&e.id, &listed, &snapshots));
-        self.apply_fences(e).await;
+        let running: Vec<String> = listed.into_iter().filter(|i| i.running).map(|i| i.name).collect();
+        if returning {
+            let snapshots: Vec<sandcastle_engine::Snapshot> = e.json(Method::GET, "/v1/snapshots", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its snapshots: {err}"))?;
+            let ids: Vec<String> = snapshots.into_iter().map(|s| s.id).collect();
+            self.write(|b| b.set_snapshots(&e.id, &ids));
+        }
+        if !self.read(|b| b.adopted.contains(&e.id)) {
+            let left = self.write(|b| b.adopt(&e.id, &running));
+            if !left.is_empty() {
+                eprintln!("sandcastle-placer: {}: the book is full; not taken in, so destroyed: {}", e.id, left.join(", "));
+            }
+        }
+        for name in self.read(|b| b.strays(&e.id, &running)) {
+            let Some(_g) = self.try_lock_name(&name) else { continue };
+            if self.read(|b| b.counts_on(&name, &e.id, true)) {
+                continue;
+            }
+            let why = serde_json::json!({ "error": "sandcastle-placer: a stray: the book places it elsewhere, or nowhere" });
+            match e.json::<serde_json::Value>(Method::POST, &format!("/v1/containers/{name}/destroy"), Some(why), Some(watch::CALL_WAIT)).await {
+                Ok(_) => eprintln!("sandcastle-placer: {name}: a stray on {}, destroyed", e.id),
+                Err(err) if err.status() == Some(404) => {}
+                Err(err) => eprintln!("sandcastle-placer: {name}: destroying a stray on {}: {err}", e.id),
+            }
+        }
         Ok(())
     }
 }

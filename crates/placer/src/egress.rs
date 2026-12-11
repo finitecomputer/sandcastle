@@ -3,8 +3,8 @@
 //! signed (sandcastle-node's `egress`): here, the placer, at
 //! `egress_listen`. The placer believes it only from the node of the
 //! engine the book places that container on, its signature checked with
-//! that node's secret: a container fenced there, or a copy left on a
-//! machine that went away and came back, is refused. A believed request
+//! that node's secret: a stray (a copy the book doesn't place there, such
+//! as one left on a machine that went away and came back) is refused. A believed request
 //! goes to the handler its start named (celld's intercept socket) as the
 //! engine would have sent it on this machine: its path and its guest's
 //! `Host` given back, the engine's `x-sandcastle-*` headers kept, the
@@ -81,6 +81,7 @@ async fn relay(p: Arc<Placer>, mut req: Request<Incoming>) -> Response<Body> {
     let mut out = Request::builder().method(method).uri(path.as_str()).body(body).expect("a request");
     let mut headers = parts.headers;
     let guest_host = headers.remove(GUEST_HOST);
+    let chunked = headers.contains_key("transfer-encoding");
     for k in sandcastle_node::http::HOP {
         if !(websocket && (k == "connection" || k == "upgrade")) {
             headers.remove(k);
@@ -90,6 +91,11 @@ async fn relay(p: Arc<Placer>, mut req: Request<Incoming>) -> Response<Body> {
     headers.remove("x-sandcastle-path");
     let host = guest_host.unwrap_or_else(|| host.parse().unwrap_or_else(|_| "intercepted".parse().expect("a header")));
     headers.insert("host", host);
+    // a body of no stated length is sent as one: hyper sends none with a
+    // GET that doesn't say it has one
+    if chunked && shape == SignedBody::Streamed {
+        headers.insert("transfer-encoding", "chunked".parse().expect("a header"));
+    }
     *out.headers_mut() = headers;
     let to_handler = async {
         let s = tokio::net::UnixStream::connect(&handler).await.map_err(|e| format!("the handler at {}: {e}", handler.display()))?;

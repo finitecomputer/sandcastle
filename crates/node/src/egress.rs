@@ -93,7 +93,9 @@ async fn forward(node: Arc<Node>, mut req: Request<Incoming>) -> Response<Body> 
     let method = req.method().clone();
     let mut headers = req.headers().clone();
     let guest_host = headers.get("host").cloned();
-    let (body, digest) = match signed_body(req.headers()) {
+    let shape = signed_body(req.headers());
+    let req_chunked = shape == SignedBody::Streamed && req.headers().contains_key("transfer-encoding");
+    let (body, digest) = match shape {
         SignedBody::Empty => (http::full(Bytes::new()), auth::sha256_hex(b"")),
         SignedBody::Whole(_) => match Limited::new(req.into_body(), WHOLE_BYTES_MAX).collect().await {
             Ok(b) => {
@@ -116,6 +118,11 @@ async fn forward(node: Arc<Node>, mut req: Request<Incoming>) -> Response<Body> 
     }
     headers.remove(auth::HEADER);
     let mut out = Request::builder().method(method).uri(ROUTE).body(body).expect("a request");
+    if req_chunked {
+        // a body of no stated length is sent as one: hyper sends none with
+        // a GET that doesn't say it has one
+        headers.insert("transfer-encoding", "chunked".parse().expect("a header"));
+    }
     *out.headers_mut() = headers;
     let oh = out.headers_mut();
     oh.insert("host", node.platform.authority().parse().expect("a host"));

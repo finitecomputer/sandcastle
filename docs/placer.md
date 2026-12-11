@@ -78,25 +78,27 @@ or counts as gone.
 ## The book
 
 Where each container runs is the placer's book (`state_dir/state.json`,
-written whole after each change). It is the one home of that fact:
+written whole after each change). It is the one home of that fact, and
+the only authority on it:
 
 - each container's engine, and the handler its start named for its
-  intercepts;
-- the containers **fenced** on an engine: ones that may still run there
-  but must not. A fenced container is destroyed on that engine as soon
-  as it answers, and nothing of it reaches the platform meanwhile: its
-  intercepts and ports are refused, and it is not listed or inspected;
+  intercepts. A start is written to the book **before** the engine is
+  asked, and its placement ends if the engine refuses it or doesn't
+  answer. So no start, answered or not, and no restart of the placer,
+  leaves a copy the book doesn't know of;
+- the engines whose running containers the book has taken in: on each
+  engine's first answer, a running container the book places nowhere
+  (one from before the placer) is placed there. A placer installed in
+  front of an engine with computers running takes them as they are;
 - the engine that holds each snapshot.
 
-A container is fenced on an engine when its machine counts as gone, when
-a call to destroy it there goes unanswered, and when a start there goes
-unanswered (it may have started). When an engine answers again (and when
-the placer starts) what it lists is set against the book before it takes
-a start (`Book::reconcile`): of two running copies of one container, the
-later started is kept and the other fenced; a running container the book
-doesn't know (one from before the placer, or a book lost) is placed
-there. A placer installed in front of an engine with computers running
-takes them as they are.
+Any other copy an engine runs is a **stray**: one the book places on
+another engine, or (once that engine is taken in) nowhere. Strays come
+from a start that went unanswered, from a destroy while the machine
+didn't answer, and from a machine that went away and came back. A stray
+is never listed, located or inspected, its intercepts and ports are
+refused, and it is destroyed at that engine's next probe (each name under
+its lock, so a start or destroy of the same name never crosses it).
 
 ## Machines that go away
 
@@ -108,21 +110,22 @@ The placer probes each engine's health every 5 s (a quarter of
   and the connection to a node is kept alive with TCP keepalives, so a
   machine's restart is seen within about 25 s.
 - **Gone:** another machine unanswered for `gone_after` (120 s by
-  default). Every container placed there is fenced, and each held `wait`
-  ends as a crash (`signal: 9`, "went away"). The platform then starts
-  the computer again, elsewhere, from its save, as after any crash.
-- **Up again:** set against the book, its fenced containers destroyed,
-  then a candidate again.
+  default). Every placement there ends, and each held `wait` ends as a
+  crash (`signal: 9`, "went away"). The platform then starts the
+  computer again, elsewhere, from its save, as after any crash.
+- **Up again:** its strays destroyed (its computers from before it went
+  away among them), then a candidate again.
 
 This machine's engine is never gone: the placer runs beside it.
 
 `gone_after` trades a person's wait for a blip's cost. A computer on a
 machine that went away waits up to `gone_after` before it starts
 elsewhere; a shorter one makes a network's blip restart computers that
-were fine. A machine cut off from the box keeps its VMs running past
-their fence, until it answers and they are destroyed. Their intercepts
-(their saves among them) are refused from the moment they are fenced, so
-the copy started elsewhere is the only one whose saves count.
+were fine. A machine cut off from the box keeps its VMs running after
+their placements end, until it answers and they are destroyed as strays.
+Their intercepts (their saves among them) are refused from the moment
+their placements end, so the copy started elsewhere is the only one
+whose saves count.
 
 ## The API
 
@@ -131,12 +134,12 @@ came, but:
 
 | Call | What the placer does |
 |---|---|
-| `GET /v1/health` | the sum of the engines that answer, and `placer.engines`: each one's `id`, `reach` (`up`, `unreachable`, `gone`, `unknown`), memory, VMs, and the containers placed and fenced there. Refused while this machine's engine doesn't answer, as that engine's would be |
-| `GET /v1/containers` | every answering engine's, but fenced copies and copies placed elsewhere |
+| `GET /v1/health` | the sum of the engines that answer, and `placer.engines`: each one's `id`, `reach` (`up`, `unreachable`, `gone`, `unknown`), memory, VMs, and the containers placed there. Refused while this machine's engine doesn't answer, as that engine's would be |
+| `GET /v1/containers` | every answering engine's, but its strays |
 | `POST …/start` | Placement, above |
-| `GET …/wait` | held through a cut connection to another machine; a crash once it is gone |
-| `POST …/destroy` | on another machine that doesn't answer: fenced, and answered as destroyed |
-| `POST …/exec` | on another machine: over its node's WebSocket, bridged to the engine's framed stream |
+| `GET …/wait` | on another machine: held through a cut connection (or a node whose engine doesn't answer), and ended when the book no longer places that run there: a crash once its machine is gone. It never follows a later run of the same name. An engine that no longer knows it (it restarted) ends it as a crash |
+| `POST …/destroy` | on another machine that doesn't answer: its placement ends (the copy there is a stray), answered as destroyed |
+| `POST …/exec` | on another machine: over its node's WebSocket, bridged to the engine's framed stream. The platform's side shut ends stdin there, and the output still comes, as on this machine |
 | `GET /v1/snapshots` | every answering engine's |
 | `POST /v1/images/pull` | this machine's engine; a pinned image is then pulled onto every other machine that answers, in the background |
 | `GET /v1/images`, `POST /v1/images/load`, `DELETE /v1/data/{disk}` | this machine's engine |
@@ -236,9 +239,15 @@ image loaded here kept here; 429 when no machine has room); exec both
 ways, a guest port, an intercept and a snapshot on the other machine;
 the relay cut: a held wait holds, then ends as a crash once the machine
 is gone (7.5 to 12.5 s after the cut, with `gone_after_s: 10`), its
-computers fenced, the stale copy's intercept refused; a computer woken
-again starts here; the relay mended: the stale copies destroyed there
-before it is up; a placer started again over the same book.
+computers' placements ended, the stale copy's intercept refused; a
+computer woken again starts here; the relay mended: the stale copies
+destroyed there as strays before it is up; a placer started again over
+the same book. A second test holds a start's connection to the other
+machine: the book places it there before any answer; the answer lost, it
+starts here. A placer restarted over a book that places a computer on a
+machine that doesn't answer refuses to start it elsewhere (503), and
+once that machine answers its strays are destroyed and what the book
+places there is kept.
 
 ## Not done
 
@@ -247,7 +256,7 @@ before it is up; a placer started again over the same book.
 - **Spreading by CPU.** Placement counts memory alone, as the engine
   admits by memory alone.
 - **More than one placer.** The book is one placer's; a second placer
-  over the same engines would fence the first's computers.
+  over the same engines would destroy the first's computers as strays.
 - **Machines of other architectures.** A pinned image is pulled by its
   digest: an index's digest serves each machine its own architecture,
   and a machine with none for it fails the pull and is passed over. One

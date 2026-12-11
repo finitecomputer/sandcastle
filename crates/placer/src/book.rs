@@ -1,21 +1,22 @@
 //! The placer's book (docs/placer.md, The book): the one home of where
 //! each container runs. It holds:
 //!
-//! - each container's engine (`placed`), set by the start that put it
-//!   there, and the platform's handler for its intercepts;
-//! - the containers fenced on an engine (`fenced`): ones that may still
-//!   run there but must not, because their machine went away and they
-//!   were started elsewhere, or a call to them could not be answered.
-//!   Each is destroyed when that engine answers again (`Placer::apply_fences`),
-//!   and nothing of it reaches the platform meanwhile: a fenced
-//!   container's intercepts and ports are refused;
+//! - each container's engine (`placed`), and the platform's handler for
+//!   its intercepts. A start writes it before the engine is asked, so no
+//!   start, answered or not, leaves a copy the book doesn't know of;
+//! - the engines whose running containers it has taken in (`adopted`), on
+//!   each one's first answer. From then on, a copy running on an engine
+//!   that the book doesn't place there is a stray (`counts_on`): never
+//!   listed, located, or let through to the platform, and destroyed at
+//!   that engine's next probe (`Placer::reconcile`). So a container placed
+//!   anew elsewhere, a start that went unanswered, and a machine that went
+//!   away and came back all end the same way;
 //! - the engine that holds each snapshot (`snapshots`), so a start from
 //!   one goes where it is.
 //!
 //! Pure: the placer's calls change it under one lock, and it is written
 //! whole to `state.json` after each change, so a restarted placer knows
-//! what it knew. What an engine lists when it answers again corrects it
-//! (`reconcile`).
+//! what it knew.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -23,11 +24,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Containers the book places, at most: past it a start is refused.
-pub const PLACEMENTS_MAX: usize = 4096;
-/// Fenced containers, across engines, at most: past it the oldest
-/// engine's are kept and a new fence is refused (its call answers an error).
-pub const FENCED_MAX: usize = 4096;
+/// Containers the book places, at most: as many as its engines may run.
+/// Past it a start is refused before any engine is asked.
+pub const PLACEMENTS_MAX: usize = crate::config::ENGINES_MAX * sandcastle_engine::config::VMS_MAX as usize;
 /// Snapshots the book knows the engine of, at most: past it a snapshot's
 /// engine is found by asking each engine.
 pub const SNAPSHOTS_MAX: usize = 4096;
@@ -42,11 +41,12 @@ pub struct Placement {
     /// The engine it runs on (its id in the configuration).
     pub engine: String,
     /// The platform's handler for its intercepts (`unix:<path>`), as its
-    /// start named it; none for a container the book found running.
+    /// start named it; none for a container the book took in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
-    /// When its engine started it (the engine's clock): of two copies, the
-    /// later is kept.
+    /// When its engine started it (the engine's clock); 0 while its start
+    /// is unanswered. With the engine, which run this is: a held `wait`
+    /// ends when it changes.
     pub started_at_ms: u64,
 }
 
@@ -57,41 +57,41 @@ pub struct Book {
     #[serde(default)]
     pub placed: BTreeMap<String, Placement>,
     #[serde(default)]
-    pub fenced: BTreeMap<String, BTreeSet<String>>,
+    pub adopted: BTreeSet<String>,
     #[serde(default)]
     pub snapshots: BTreeMap<String, String>,
-    /// The handler the platform named last: a found container's, until a
-    /// start names its own.
+    /// The handler the platform named last: a taken-in container's, until
+    /// a start names its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler: Option<String>,
 }
 
 impl Default for Book {
     fn default() -> Book {
-        Book { version: VERSION, placed: BTreeMap::new(), fenced: BTreeMap::new(), snapshots: BTreeMap::new(), handler: None }
+        Book { version: VERSION, placed: BTreeMap::new(), adopted: BTreeSet::new(), snapshots: BTreeMap::new(), handler: None }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BookError {
-    /// `PLACEMENTS_MAX` or `FENCED_MAX` reached.
-    Full(&'static str),
+    /// `PLACEMENTS_MAX` reached.
+    Full,
 }
 
 impl std::fmt::Display for BookError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BookError::Full(what) => write!(f, "the placer's book holds as many {what} as it may"),
+            BookError::Full => write!(f, "the placer's book places as many containers as it may ({PLACEMENTS_MAX})"),
         }
     }
 }
 
 impl Book {
     /// The book in `dir`, or an empty one when there is none yet.
-    /// Placements and fences on engines `known` doesn't name are dropped:
-    /// a machine taken out of the configuration takes its containers with
-    /// it. A book that doesn't read is an error: the placer won't guess
-    /// where containers run.
+    /// What it holds of engines `known` doesn't name is dropped: a machine
+    /// taken out of the configuration takes its containers with it. A book
+    /// that doesn't read is an error: the placer won't guess where
+    /// containers run.
     pub fn load(dir: &Path, known: &BTreeSet<String>) -> Result<(Book, Vec<String>), String> {
         let path = dir.join(FILE);
         let bytes = match std::fs::read(&path) {
@@ -111,13 +111,7 @@ impl Book {
             }
             keep
         });
-        book.fenced.retain(|engine, names| {
-            let keep = known.contains(engine);
-            if !keep {
-                dropped.extend(names.iter().map(|n| format!("{n} (fenced on {engine})")));
-            }
-            keep
-        });
+        book.adopted.retain(|e| known.contains(e));
         book.snapshots.retain(|_, e| known.contains(e));
         Ok((book, dropped))
     }
@@ -144,78 +138,68 @@ impl Book {
         self.placed.get(name).map(|p| p.engine.as_str())
     }
 
-    pub fn is_fenced(&self, name: &str) -> bool {
-        self.fenced.values().any(|n| n.contains(name))
+    /// Whether a copy of `name` on `engine` is the platform's to see: the
+    /// one the book places there, or one the book places nowhere that
+    /// doesn't run (its end, for a `wait`) or that runs on an engine not
+    /// yet taken in. Any other running copy is a stray.
+    pub fn counts_on(&self, name: &str, engine: &str, running: bool) -> bool {
+        match self.engine_of(name) {
+            Some(on) => on == engine,
+            None => !running || !self.adopted.contains(engine),
+        }
     }
 
-    pub fn is_fenced_on(&self, name: &str, engine: &str) -> bool {
-        self.fenced.get(engine).is_some_and(|n| n.contains(name))
-    }
-
-    pub fn fenced_on(&self, engine: &str) -> Vec<String> {
-        self.fenced.get(engine).map(|n| n.iter().cloned().collect()).unwrap_or_default()
-    }
-
-    fn fenced_count(&self) -> usize {
-        self.fenced.values().map(BTreeSet::len).sum()
-    }
-
-    /// Places `name` on `engine`: what a start that answered, or a
-    /// container found there, says. A fence of it there is lifted: what
-    /// was there is gone, or the engine would have refused the start.
+    /// Places `name` on `engine`, before its start there is sent (its
+    /// `started_at_ms` 0), and again once it answers. A copy where it was
+    /// before, on another engine, is a stray from now on.
     pub fn place(&mut self, name: &str, engine: &str, handler: Option<String>, started_at_ms: u64) -> Result<(), BookError> {
         if !self.placed.contains_key(name) && self.placed.len() >= PLACEMENTS_MAX {
-            return Err(BookError::Full("containers"));
+            return Err(BookError::Full);
         }
         if let Some(h) = &handler {
             self.handler = Some(h.clone());
         }
         let handler = handler.or_else(|| self.placed.get(name).filter(|p| p.engine == engine).and_then(|p| p.handler.clone()));
-        self.unfence(name, engine);
         self.placed.insert(name.to_string(), Placement { engine: engine.to_string(), handler, started_at_ms });
         Ok(())
     }
 
-    /// Fences `name` on `engine`: it must not run there, and is destroyed
-    /// when the engine answers. Its placement there ends.
-    pub fn fence(&mut self, name: &str, engine: &str) -> Result<(), BookError> {
-        if !self.is_fenced_on(name, engine) && self.fenced_count() >= FENCED_MAX {
-            return Err(BookError::Full("fenced containers"));
-        }
-        if self.engine_of(name) == Some(engine) {
-            self.placed.remove(name);
-        }
-        self.fenced.entry(engine.to_string()).or_default().insert(name.to_string());
-        Ok(())
-    }
-
-    pub fn unfence(&mut self, name: &str, engine: &str) {
-        if let Some(n) = self.fenced.get_mut(engine) {
-            n.remove(name);
-            if n.is_empty() {
-                self.fenced.remove(engine);
-            }
-        }
-    }
-
-    /// Every container placed on `engine`, fenced: its machine went away.
-    /// Past `FENCED_MAX` the placement simply ends; the engine's next
-    /// answer (`reconcile`) still finds the copy and fences it.
-    pub fn fence_engine(&mut self, engine: &str) -> Vec<String> {
-        let names: Vec<String> = self.placed.iter().filter(|(_, p)| p.engine == engine).map(|(n, _)| n.clone()).collect();
-        for n in &names {
-            if self.fence(n, engine).is_err() {
-                self.placed.remove(n);
-            }
-        }
-        names
-    }
-
-    /// `name`'s placement on `engine` ends: destroyed there, or gone from it.
+    /// `name`'s placement on `engine` ends: destroyed there, gone from it,
+    /// or its start refused or unanswered. A copy left there is a stray.
     pub fn forget(&mut self, name: &str, engine: &str) {
         if self.engine_of(name) == Some(engine) {
             self.placed.remove(name);
         }
+    }
+
+    /// Every placement on `engine` ends: its machine went away. Its copies
+    /// are strays when it answers again.
+    pub fn forget_engine(&mut self, engine: &str) -> Vec<String> {
+        let names: Vec<String> = self.placed.iter().filter(|(_, p)| p.engine == engine).map(|(n, _)| n.clone()).collect();
+        for n in &names {
+            self.placed.remove(n);
+        }
+        names
+    }
+
+    /// `engine`'s running containers taken in, on its first answer: each
+    /// the book places nowhere is placed there. Those it can't place (the
+    /// book is full) are returned; they are strays like any other.
+    pub fn adopt(&mut self, engine: &str, running: &[String]) -> Vec<String> {
+        let mut left = vec![];
+        if self.adopted.insert(engine.to_string()) {
+            for name in running {
+                if self.engine_of(name).is_none() && self.place(name, engine, None, 0).is_err() {
+                    left.push(name.clone());
+                }
+            }
+        }
+        left
+    }
+
+    /// The strays among what runs on `engine`.
+    pub fn strays(&self, engine: &str, running: &[String]) -> Vec<String> {
+        running.iter().filter(|n| !self.counts_on(n, engine, true)).cloned().collect()
     }
 
     pub fn snapshot_engine(&self, id: &str) -> Option<&str> {
@@ -232,58 +216,16 @@ impl Book {
         self.snapshots.remove(id);
     }
 
-    /// What `engine` lists, as it answers again (or for the first time),
-    /// set against the book. Each listed: its name, when it started, and
-    /// whether it runs.
-    ///
-    /// - a container fenced there stays fenced (`apply_fences` destroys it);
-    /// - one running there that the book places there is kept;
-    /// - one running there that the book places elsewhere is a second copy:
-    ///   the later started is kept and the other fenced;
-    /// - one running there that the book doesn't know (a container from
-    ///   before the placer, or a book lost) is placed there;
-    /// - a fence there of a container it doesn't list ends: nothing is left
-    ///   to destroy;
-    /// - a placement there of one it doesn't list stays: its `wait` is the
-    ///   engine's to answer, and the platform's destroy ends it;
-    /// - its snapshots are the ones it lists.
-    pub fn reconcile(&mut self, engine: &str, listed: &[(String, u64, bool)], snapshots: &[String]) {
-        let names: BTreeSet<&str> = listed.iter().map(|(n, _, _)| n.as_str()).collect();
-        for (name, started, _) in listed.iter().filter(|(_, _, running)| *running) {
-            if self.is_fenced_on(name, engine) {
-                continue;
-            }
-            match self.placed.get(name).cloned() {
-                Some(p) if p.engine == engine => {
-                    self.placed.get_mut(name).expect("just read").started_at_ms = *started;
-                }
-                Some(p) if *started > p.started_at_ms => {
-                    // this one is the later: the other is fenced where it is
-                    let _ = self.fence(name, &p.engine);
-                    let _ = self.place(name, engine, None, *started);
-                }
-                Some(_) => {
-                    let _ = self.fence(name, engine);
-                }
-                None => {
-                    let _ = self.place(name, engine, None, *started);
-                }
-            }
-        }
-        if let Some(f) = self.fenced.get_mut(engine) {
-            f.retain(|n| names.contains(n.as_str()));
-            if f.is_empty() {
-                self.fenced.remove(engine);
-            }
-        }
+    /// `engine`'s snapshots are the ones it lists.
+    pub fn set_snapshots(&mut self, engine: &str, ids: &[String]) {
         self.snapshots.retain(|_, e| e != engine);
-        for id in snapshots {
+        for id in ids {
             self.note_snapshot(id, engine);
         }
     }
 
-    pub fn count_on(&self, engine: &str) -> (usize, usize) {
-        (self.placed.values().filter(|p| p.engine == engine).count(), self.fenced.get(engine).map(BTreeSet::len).unwrap_or(0))
+    pub fn count_on(&self, engine: &str) -> usize {
+        self.placed.values().filter(|p| p.engine == engine).count()
     }
 }
 
@@ -344,72 +286,59 @@ mod tests {
         assert!(choose(vec![], 256, None).is_empty());
     }
 
-    // Goal: a machine that goes away has its containers fenced, not
-    // placed; a start elsewhere places one again; a fence lifts once
-    // applied; placing a container lifts its fence on that engine.
+    // Goal: the book places each container on one engine at a time; a
+    // start placed elsewhere moves it, a forget ends it only on its own
+    // engine, and a machine that goes away loses all of its placements.
     #[test]
-    fn fences() {
+    fn places_and_forgets() {
         let mut b = Book::default();
         b.place("x", "mac-b", Some("unix:/h".into()), 1).unwrap();
         b.place("y", "mac-b", None, 2).unwrap();
         b.place("z", "mac-a", None, 3).unwrap();
-        assert_eq!(b.placement("y").unwrap().handler, None, "a found container has no handler of its own");
+        assert_eq!(b.placement("y").unwrap().handler, None, "a taken-in container has no handler of its own");
         assert_eq!(b.handler.as_deref(), Some("unix:/h"), "the platform's last handler");
-        assert_eq!(b.fence_engine("mac-b"), ["x", "y"]);
-        assert_eq!((b.engine_of("x"), b.is_fenced("x"), b.is_fenced_on("x", "mac-b")), (None, true, true));
-        assert_eq!(b.engine_of("z"), Some("mac-a"));
+        b.place("x", "mac-b", None, 4).unwrap();
+        assert_eq!(b.placement("x").unwrap().handler.as_deref(), Some("unix:/h"), "a start's answer keeps its handler");
+        assert_eq!(b.forget_engine("mac-b"), ["x", "y"]);
+        assert_eq!((b.engine_of("x"), b.engine_of("y"), b.engine_of("z")), (None, None, Some("mac-a")));
         b.place("x", "mac-a", Some("unix:/h".into()), 10).unwrap();
-        assert_eq!((b.engine_of("x"), b.is_fenced_on("x", "mac-b")), (Some("mac-a"), true), "running elsewhere; still fenced where it was");
-        b.unfence("x", "mac-b");
-        assert_eq!(b.fenced_on("mac-b"), ["y"]);
-        b.place("y", "mac-b", None, 11).unwrap();
-        assert!(!b.is_fenced("y"), "a start where it was fenced: what was there is gone");
-        assert!(b.fenced.is_empty(), "an engine with no fences has no entry");
-        b.forget("y", "mac-a");
-        assert_eq!(b.engine_of("y"), Some("mac-b"), "forgotten only on its own engine");
-        b.forget("y", "mac-b");
-        assert_eq!(b.engine_of("y"), None);
+        b.place("x", "mac-b", None, 0).unwrap();
+        assert_eq!(b.placement("x").unwrap().handler, None, "moved: its handler there is its start's");
+        b.forget("x", "mac-a");
+        assert_eq!(b.engine_of("x"), Some("mac-b"), "forgotten only on its own engine");
+        b.forget("x", "mac-b");
+        assert_eq!(b.engine_of("x"), None);
     }
 
-    // Goal: what an engine lists corrects the book. A fenced copy stays
-    // fenced; of two running copies the later is kept; a running container
-    // the book doesn't know is placed, one that doesn't run is not; a fence
-    // of something it no longer lists ends; a placement it no longer lists
-    // stays, for its wait; its snapshots are what it lists. Replayed, the
-    // same list changes nothing.
+    // Goal: an engine's running containers are taken in once, on its first
+    // answer; a running copy the book places elsewhere is always a stray,
+    // and after it is taken in, so is one it places nowhere; an ended one
+    // placed nowhere still counts (for its wait).
+    // Replayed, taking in changes nothing.
     #[test]
-    fn reconciles() {
+    fn adopts_once_then_finds_strays() {
         let mut b = Book::default();
-        b.place("kept", "a", None, 5).unwrap();
-        b.place("ended", "a", None, 5).unwrap();
-        b.place("newer-here", "b", None, 5).unwrap();
-        b.place("older-here", "b", None, 50).unwrap();
-        b.fence("stale", "a").unwrap();
-        b.fence("vanished", "a").unwrap();
+        b.place("elsewhere", "b", None, 5).unwrap();
+        let running: Vec<String> = ["found", "elsewhere"].iter().map(|s| s.to_string()).collect();
+        assert!(b.counts_on("found", "a", true), "not yet taken in: it counts");
+        assert_eq!(b.strays("a", &running), ["elsewhere"], "before it is taken in, only a copy placed elsewhere is a stray");
+        assert_eq!(b.adopt("a", &running), Vec::<String>::new());
+        assert_eq!((b.engine_of("found"), b.engine_of("elsewhere")), (Some("a"), Some("b")), "placed nowhere: taken in; placed elsewhere: not");
+        assert_eq!(b.strays("a", &running), ["elsewhere"]);
+        let after = b.clone();
+        b.forget("found", "a");
+        assert_eq!(b.adopt("a", &running), Vec::<String>::new());
+        assert_eq!(b.engine_of("found"), None, "taken in once: a forgotten copy is not taken in again");
+        assert_eq!(b.strays("a", &running), ["found", "elsewhere"]);
+        assert!(b.counts_on("found", "a", false), "an ended copy placed nowhere counts, for its wait");
+        assert!(!b.counts_on("elsewhere", "a", false), "placed elsewhere: it doesn't, ended or not");
+        let mut c = after.clone();
+        c.adopt("a", &running);
+        assert_eq!(c, after, "replayed: no change");
         b.note_snapshot("s-old", "a");
         b.note_snapshot("s-b", "b");
-        let listed = vec![
-            ("kept".into(), 6, true),
-            ("stale".into(), 1, true),
-            ("newer-here".into(), 9, true),
-            ("older-here".into(), 7, true),
-            ("found".into(), 3, true),
-            ("dead".into(), 4, false),
-        ];
-        b.reconcile("a", &listed, &["s-new".into()]);
-        let after = b.clone();
-        assert_eq!(b.placement("kept").unwrap().started_at_ms, 6);
-        assert_eq!(b.engine_of("ended"), Some("a"), "not listed: kept for its wait");
-        assert_eq!(b.fenced_on("a"), ["older-here", "stale"]);
-        assert_eq!(b.engine_of("newer-here"), Some("a"), "the later copy is kept");
-        assert!(b.is_fenced_on("newer-here", "b"), "the earlier one is fenced where it is");
-        assert_eq!(b.engine_of("older-here"), Some("b"));
-        assert_eq!(b.engine_of("found"), Some("a"));
-        assert_eq!(b.engine_of("dead"), None, "not running: no copy to place");
-        assert!(!b.is_fenced("vanished"), "nothing left to destroy");
+        b.set_snapshots("a", &["s-new".into()]);
         assert_eq!((b.snapshot_engine("s-new"), b.snapshot_engine("s-old"), b.snapshot_engine("s-b")), (Some("a"), None, Some("b")));
-        b.reconcile("a", &listed, &["s-new".into()]);
-        assert_eq!(b, after, "replayed: no change");
     }
 
     // Goal: the book survives a restart whole; one of another version, or
@@ -424,14 +353,16 @@ mod tests {
         assert_eq!(Book::load(&dir, &ids).unwrap(), (Book::default(), vec![]));
         let mut b = Book::default();
         b.place("x", "a", Some("unix:/h".into()), 1).unwrap();
-        b.place("y", "b", None, 2).unwrap();
-        b.fence("z", "b").unwrap();
+        b.place("y", "b", None, 0).unwrap();
+        b.adopt("a", &[]);
+        b.adopt("b", &[]);
         b.note_snapshot("s", "b");
         b.save(&dir).unwrap();
         assert_eq!(Book::load(&dir, &ids).unwrap(), (b.clone(), vec![]));
         let (only_a, dropped) = Book::load(&dir, &known(&["a"])).unwrap();
-        assert_eq!((only_a.engine_of("x"), only_a.engine_of("y"), only_a.is_fenced("z"), only_a.snapshot_engine("s")), (Some("a"), None, false, None));
-        assert_eq!(dropped, ["y (on b)", "z (fenced on b)"]);
+        assert_eq!((only_a.engine_of("x"), only_a.engine_of("y"), only_a.snapshot_engine("s")), (Some("a"), None, None));
+        assert_eq!(only_a.adopted, known(&["a"]));
+        assert_eq!(dropped, ["y (on b)"]);
         std::fs::write(dir.join(FILE), r#"{"version":2}"#).unwrap();
         assert!(Book::load(&dir, &ids).unwrap_err().contains("version 2"));
         std::fs::write(dir.join(FILE), "{").unwrap();
@@ -440,20 +371,17 @@ mod tests {
     }
 
     // Goal: the book is bounded: past its placements a start is refused,
-    // past its fences a fence is; an existing entry may still change.
+    // and taking in returns what it couldn't place; an existing entry may
+    // still change.
     #[test]
     fn bounded() {
         let mut b = Book::default();
         for i in 0..PLACEMENTS_MAX {
             b.place(&format!("c{i}"), "a", None, 0).unwrap();
         }
-        assert_eq!(b.place("one-more", "a", None, 0), Err(BookError::Full("containers")));
+        assert_eq!(b.place("one-more", "a", None, 0), Err(BookError::Full));
         b.place("c0", "b", None, 1).unwrap();
-        let mut f = Book::default();
-        for i in 0..FENCED_MAX {
-            f.fence(&format!("c{i}"), "a").unwrap();
-        }
-        assert_eq!(f.fence("one-more", "a"), Err(BookError::Full("fenced containers")));
-        f.fence("c0", "a").unwrap();
+        assert_eq!(b.adopt("b", &["c1".into(), "new".into()]), ["new"]);
+        assert_eq!(b.strays("b", &["new".into()]), ["new"]);
     }
 }

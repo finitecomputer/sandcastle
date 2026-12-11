@@ -65,7 +65,7 @@ pub enum Reach {
     Up,
     /// Its last probe went unanswered; its containers are still its own.
     Unreachable,
-    /// Unanswered past `gone_after`: its containers are fenced.
+    /// Unanswered past `gone_after`: its placements ended.
     Gone,
 }
 
@@ -114,9 +114,6 @@ pub struct Status {
     pub health: Option<Health>,
     /// Why its last probe failed.
     pub error: Option<String>,
-    /// Bumped when one of its containers is fenced outside a probe, so a
-    /// held `wait` on it looks again.
-    pub epoch: u64,
 }
 
 pub struct Engine {
@@ -191,11 +188,6 @@ impl Engine {
 
     pub fn reach(&self) -> Reach {
         self.status.borrow().reach
-    }
-
-    /// Bumps `epoch`: a held `wait` on one of its containers looks again.
-    pub fn nudge(&self) {
-        self.status.send_modify(|s| s.epoch = s.epoch.wrapping_add(1));
     }
 
     async fn tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, Unanswered> {

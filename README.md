@@ -32,8 +32,8 @@ Linux/KVM test node, 2026-10-01, with seccomp enforced
 | celld's conformance Worker, every method of `ctx.container` | 25 of 25 |
 
 Placement across machines is the placer's (docs/placer.md): one box's
-computers on several machines, by free memory, fenced when a machine
-goes away. What is not done: live migration, no warm (paused) tier, as
+computers on several machines, by free memory, started elsewhere when a
+machine goes away. What is not done: live migration, no warm (paused) tier, as
 on Cloudflare; libkrunfw is not yet distributed with
 binaries (a licensing question: a GPL kernel inside an LGPL library); and
 the debt in docs/krun-engine.md, Debt. The driver

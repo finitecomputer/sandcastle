@@ -118,7 +118,7 @@ pub async fn route(node: Arc<Node>, req: Request<Incoming>) -> Response<Body> {
         (&Method::GET, ["v1", "containers"])
         | (&Method::GET, ["v1", "containers", _])
         | (&Method::GET, ["v1", "containers", _, "wait" | "logs"])
-        | (&Method::POST, ["v1", "containers", _, "destroy" | "signal" | "snapshots"])
+        | (&Method::POST, ["v1", "containers", _, "destroy" | "signal" | "snapshots" | "reclaim"])
         | (&Method::PUT, ["v1", "containers", _, "intercepts"])
         | (&Method::GET, ["v1", "snapshots"])
         | (&Method::DELETE, ["v1", "snapshots", _])
@@ -248,7 +248,10 @@ where
         }
         let _ = tx.close().await;
     };
-    // the platform's frames (stdin, resize, signal), each checked whole
+    // the platform's frames (stdin, resize, signal), each checked whole;
+    // when they end, the engine is told it has all of them (its write side
+    // shut), and its output still comes to its last frame, as it would to
+    // a client on its own socket
     let to_engine = async move {
         // Bounded by the socket's life.
         while let Some(Ok(msg)) = rx.next().await {
@@ -267,10 +270,12 @@ where
                 break;
             }
         }
+        let _ = ew.shutdown().await;
     };
+    tokio::pin!(to_ws);
     tokio::select! {
-        _ = to_ws => {}
-        _ = to_engine => {}
+        _ = &mut to_ws => {}
+        _ = to_engine => to_ws.await,
     }
 }
 

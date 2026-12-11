@@ -39,10 +39,13 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// The network between the machines: a TCP relay to mac-b's node that
-/// the test cuts (every connection dropped, none taken) and mends.
+/// the test cuts (every connection dropped, none taken) and mends, and
+/// that can hold the connections whose request names `hold` (taken, and
+/// nothing passed on until the hold ends or the wire is cut).
 struct Wire {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
+    hold: tokio::sync::watch::Sender<Option<&'static str>>,
 }
 
 impl Wire {
@@ -50,6 +53,7 @@ impl Wire {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (cut, rx) = tokio::sync::watch::channel(false);
+        let (hold, held) = tokio::sync::watch::channel(None::<&'static str>);
         tokio::spawn(async move {
             // Unbounded by design: the test's life.
             loop {
@@ -57,9 +61,23 @@ impl Wire {
                 if *rx.borrow() {
                     continue;
                 }
-                let mut rx = rx.clone();
+                let (mut rx, mut held) = (rx.clone(), held.clone());
                 tokio::spawn(async move {
+                    // a request's head comes first, in one read here
+                    let mut first = vec![0u8; 4096];
+                    let Ok(n) = c.read(&mut first).await else { return };
+                    first.truncate(n);
+                    let needle = *held.borrow();
+                    if needle.is_some_and(|h| String::from_utf8_lossy(&first).contains(h)) {
+                        tokio::select! {
+                            _ = held.wait_for(|h| h.is_none()) => {}
+                            _ = rx.wait_for(|cut| *cut) => return,
+                        }
+                    }
                     let Ok(mut s) = tokio::net::TcpStream::connect(to).await else { return };
+                    if s.write_all(&first).await.is_err() {
+                        return;
+                    }
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut c, &mut s) => {}
                         _ = rx.wait_for(|cut| *cut) => {}
@@ -67,7 +85,7 @@ impl Wire {
                 });
             }
         });
-        Wire { addr, cut }
+        Wire { addr, cut, hold }
     }
 }
 
@@ -209,14 +227,26 @@ async fn running(placer: &EngineClient) -> Vec<String> {
     placer.list().await.unwrap().into_iter().filter(|i| i.running).map(|i| i.name).collect()
 }
 
+/// How an exec's input ends.
+#[derive(Clone, Copy, PartialEq)]
+enum StdinEnd {
+    /// An empty stdin frame, the write side left open.
+    Frame,
+    /// The write side shut, no frame.
+    Shut,
+}
+
 /// An exec through the placer: its stdout, and how it ended.
-async fn exec(placer: &EngineClient, name: &str, cmd: &[&str], stdin: Option<&[u8]>) -> (Vec<u8>, serde_json::Value) {
+async fn exec(placer: &EngineClient, name: &str, cmd: &[&str], stdin: Option<(&[u8], StdinEnd)>) -> (Vec<u8>, serde_json::Value) {
     let spec = ExecRequest { cmd: cmd.iter().map(|s| s.to_string()).collect(), stdin: stdin.is_some(), ..ExecRequest::default() };
     let up = placer.exec(name, &spec).await.unwrap();
     let (mut r, mut w) = tokio::io::split(hyper_util::rt::TokioIo::new(up));
-    if let Some(input) = stdin {
+    if let Some((input, end)) = stdin {
         w.write_all(&exec_stream::encode(Stream::Stdin, input)).await.unwrap();
-        w.write_all(&exec_stream::encode(Stream::Stdin, b"")).await.unwrap();
+        match end {
+            StdinEnd::Frame => w.write_all(&exec_stream::encode(Stream::Stdin, b"")).await.unwrap(),
+            StdinEnd::Shut => w.shutdown().await.unwrap(),
+        }
     }
     let mut d = Decoder::default();
     let mut out = vec![];
@@ -264,15 +294,15 @@ fn guest_port(ports: &Path, name: &str, port: u16, host: &str) -> String {
 //   a guest port, an intercept back to celld (its path, its guest's Host,
 //   none of the hop's headers), a snapshot and a start from it all work;
 // - invalid: when the wire is cut, a held wait on the other machine ends
-//   as a crash once it counts as gone (not before), its computers are
-//   fenced (not listed, not inspected), and the stale copy's intercepts are
+//   as a crash once it counts as gone (not before), its computers' places
+//   end (not listed, not inspected), and the stale copy's intercepts are
 //   refused; a computer woken again starts here;
 // - replay: when the wire is mended, the stale copies are destroyed there
 //   before it takes a start, and only the live copy is listed;
 // - restart: a placer started again over the same book knows where each
 //   computer runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn places_across_machines_and_fences_one_that_goes() {
+async fn places_across_machines_and_survives_one_that_goes() {
     let dir = scratch("all");
     let a = FakeEngine::start_with(&dir.join("a"), Options { memory_mib_max: Some(1024) }).await.unwrap();
     let b = FakeEngine::start_with(&dir.join("b"), Options { memory_mib_max: Some(4096) }).await.unwrap();
@@ -324,8 +354,16 @@ async fn places_across_machines_and_fences_one_that_goes() {
     // mac-b's computer, through the placer: exec both ways, a port, an intercept
     let (out, ended) = exec(&celld, "c1", &["echo", "from", "mac-b"], None).await;
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("from mac-b\n", Some(0)));
-    let (out, ended) = exec(&celld, "c1", &["cat"], Some(b"stdin crosses")).await;
+    let (out, ended) = exec(&celld, "c1", &["cat"], Some((b"stdin crosses", StdinEnd::Frame))).await;
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("stdin crosses", Some(0)));
+    // input ended by shutting the write side: the output still comes, to its exit
+    for name in ["c2", "c1"] {
+        let (out, ended) = exec(&celld, name, &["cat"], Some((b"then shut", StdinEnd::Shut))).await;
+        assert_eq!((String::from_utf8_lossy(&out).as_ref(), ended["code"].as_i64()), ("then shut", Some(0)), "{name}");
+    }
+    // the engine's other calls reach mac-b's: reclaim
+    let (status, reclaimed) = raw(&config.listen.join("engine.sock"), "POST", "/v1/containers/c1/reclaim", serde_json::Value::Null).await;
+    assert_eq!((status, reclaimed["freeKibAfter"].as_u64()), (200, Some(0)), "{reclaimed}");
     let answer = guest_port(&ports_sock, "c1", 8080, "c1.fragment.test");
     assert!(answer.starts_with("HTTP/1.1 200") && answer.contains(r#""container":"c1""#) && answer.contains(r#""host":"c1.fragment.test""#), "{answer}");
     assert!(guest_port(&ports_sock, "c2", 8080, "c2.test").contains(r#""container":"c2""#), "mac-a's port, as the engine hands it");
@@ -335,6 +373,11 @@ async fn places_across_machines_and_fences_one_that_goes() {
         took.lock().unwrap().last().cloned().unwrap(),
         Took { path: "/f?x=1".into(), host: "files.fragment.internal:8080".into(), container: "c1".into(), intercept: "0".into(), body: "a save".into(), leaked: vec![] }
     );
+    // a body of no stated length, on a GET: whole, across both hops
+    let chunked = serde_json::json!({ "method": "GET", "url": "http://files.fragment.internal:8080/g", "headers": { "transfer-encoding": "chunked" }, "body": "a chunked get" });
+    let (_, fetched) = raw(&b.engine, "POST", "/fake/v1/containers/c1/fetch", chunked).await;
+    assert_eq!(fetched["status"].as_u64(), Some(200), "{fetched}");
+    assert_eq!(took.lock().unwrap().last().map(|t| (t.path.clone(), t.body.clone())), Some(("/g".into(), "a chunked get".into())));
     // a snapshot on mac-b, and a start from it, there
     let snap = celld.snapshot("c3", Some("kept".into())).await.unwrap();
     celld.destroy("c3", None).await.unwrap();
@@ -356,8 +399,8 @@ async fn places_across_machines_and_fences_one_that_goes() {
     assert_eq!((exit.signal, exit.destroyed), (Some(9), false), "a crash: {exit:?}");
     assert!(exit.error.as_deref().unwrap_or("").contains("went away"), "{exit:?}");
     let mb = engine_health(&celld, "mac-b").await;
-    assert_eq!((mb["reach"].as_str(), mb["placed"].as_u64(), mb["fenced"].as_u64()), (Some("gone"), Some(0), Some(2)), "{mb}");
-    assert!(celld.inspect("c1").await.unwrap().is_none(), "fenced: not running here");
+    assert_eq!((mb["reach"].as_str(), mb["placed"].as_u64()), (Some("gone"), Some(0)), "{mb}");
+    assert!(celld.inspect("c1").await.unwrap().is_none(), "placed nowhere: not running here");
     let listed = running(&celld).await;
     assert_eq!(listed, ["c2"]);
     // the stale copy on mac-b still runs there, and is refused here
@@ -370,16 +413,16 @@ async fn places_across_machines_and_fences_one_that_goes() {
     celld.start("c1", &start_of(PINNED, "basic", &handler), true).await.unwrap();
     assert_eq!(placer.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
 
-    // mended: the stale copies are destroyed there first
+    // mended: the stale copies are strays, destroyed there first
     wire.cut.send_replace(false);
     until_reach(&celld, "mac-b", "up", WAIT).await;
     for name in ["c1", "c3"] {
         let (status, info) = raw(&b.engine, "GET", &format!("/v1/containers/{name}"), serde_json::Value::Null).await;
         assert_eq!((status, info["running"].as_bool(), info["exit"]["destroyed"].as_bool()), (200, Some(false), Some(true)), "{name}: {info}");
-        assert!(info["exit"]["error"].as_str().unwrap_or("").contains("fenced"), "{info}");
+        assert!(info["exit"]["error"].as_str().unwrap_or("").contains("stray"), "{info}");
     }
     let mb = engine_health(&celld, "mac-b").await;
-    assert_eq!((mb["placed"].as_u64(), mb["fenced"].as_u64()), (Some(0), Some(0)), "{mb}");
+    assert_eq!(mb["placed"].as_u64(), Some(0), "{mb}");
     let listed = running(&celld).await;
     assert_eq!(listed, ["c1"], "the live copy only");
     assert_eq!(celld.inspect("c1").await.unwrap().unwrap().labels.get("node"), None, "mac-a's, not mac-b's");
@@ -387,5 +430,105 @@ async fn places_across_machines_and_fences_one_that_goes() {
     // a placer started again over the same book
     let again = Placer::new(PlacerConfig { listen: dir.join("p2"), ..config }).unwrap();
     assert_eq!(again.read(|bk| bk.engine_of("c1").map(str::to_string)).as_deref(), Some("mac-a"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Goal: a start the placer sends to a machine is in its book before
+// that machine answers, so neither a lost answer nor the placer's own
+// restart leaves a copy it doesn't know of:
+// - valid: while a start waits on mac-b, the book already places it there;
+//   when the answer is lost, it starts here instead, placed here;
+// - restart: a placer started over a book that places a computer on a
+//   machine that doesn't answer refuses to start it anywhere else (503),
+//   and its destroy answers destroyed;
+// - replay: once that machine answers, a copy the book places there is
+//   kept, and one it no longer places is a stray, destroyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_booked_before_it_is_sent() {
+    let dir = scratch("book");
+    let a = FakeEngine::start_with(&dir.join("a"), Options { memory_mib_max: Some(1024) }).await.unwrap();
+    let b = FakeEngine::start_with(&dir.join("b"), Options { memory_mib_max: Some(4096) }).await.unwrap();
+    let handler = dir.join("celld.sock");
+    let _took = celld_handler(&handler).await;
+    let egress = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let egress_addr = egress.local_addr().unwrap();
+    let node_addr = node(&dir.join("b"), &b, egress_addr).await;
+    let wire = Wire::to(node_addr).await;
+    let config = placer_config(&dir, &a, wire.addr, egress_addr);
+    // a placer on a runtime of its own: shut down, it is gone whole, as a
+    // process that ends
+    let serve = |config: &PlacerConfig, rt: &tokio::runtime::Runtime, egress: std::net::TcpListener| {
+        let _in = rt.enter();
+        let placer = Arc::new(Placer::new(config.clone()).unwrap());
+        std::fs::create_dir_all(&config.listen).unwrap();
+        let api = sandcastle_placer::bind_private(&config.listen.join("engine.sock")).unwrap();
+        let ports = sandcastle_placer::bind_private(&config.listen.join("ports.sock")).unwrap();
+        egress.set_nonblocking(true).unwrap();
+        let egress = tokio::net::TcpListener::from_std(egress).unwrap();
+        rt.spawn(sandcastle_placer::serve(placer.clone(), api, ports, egress));
+        (placer, EngineClient::new(config.listen.join("engine.sock")))
+    };
+    let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let first = runtime();
+    let (placer, celld) = serve(&config, &first, egress);
+    until_reach(&celld, "mac-b", "up", WAIT).await;
+
+    // in flight: the wire holds the start's connection to mac-b, and the
+    // book places it there before mac-b says anything
+    wire.hold.send_replace(Some("/v1/containers/slow/start"));
+    let c = celld.clone();
+    let h = handler.clone();
+    let slow = tokio::spawn(async move { c.start("slow", &start_of(PINNED, "basic", &h), true).await });
+    let since = Instant::now();
+    while placer.read(|bk| bk.placement("slow").cloned()).is_none() {
+        assert!(since.elapsed() < WAIT, "never booked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let booked = placer.read(|bk| bk.placement("slow").cloned()).unwrap();
+    assert_eq!((booked.engine.as_str(), booked.started_at_ms, slow.is_finished()), ("mac-b", 0, false), "booked, unanswered");
+    // its answer lost: here instead
+    wire.cut.send_replace(true);
+    wire.hold.send_replace(None);
+    tokio::time::timeout(WAIT, slow).await.expect("the start ends").unwrap().unwrap();
+    assert_eq!(placer.read(|bk| bk.engine_of("slow").map(str::to_string)).as_deref(), Some("mac-a"));
+    drop(placer);
+    first.shutdown_background();
+
+    // the placer went away while mac-b ran two computers: one the book
+    // places there, and one whose start there it booked and never heard of
+    for name in ["kept", "mid"] {
+        let (status, _) = raw(&b.engine, "POST", &format!("/v1/containers/{name}/start"), serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
+        assert!(status < 300, "{name}: {status}");
+    }
+    let known = ["mac-a", "mac-b"].iter().map(|s| s.to_string()).collect();
+    let (mut book, _) = sandcastle_placer::Book::load(&config.state_dir, &known).unwrap();
+    book.place("kept", "mac-b", None, 0).unwrap();
+    book.place("mid", "mac-b", None, 0).unwrap();
+    book.save(&config.state_dir).unwrap();
+    let second = runtime();
+    let (placer, celld) = serve(&PlacerConfig { listen: dir.join("p2"), ..config.clone() }, &second, std::net::TcpListener::bind(egress_addr).unwrap());
+    let since = Instant::now();
+    while celld.health().await.is_err() {
+        assert!(since.elapsed() < WAIT, "the placer never answered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refused = celld.start("mid", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
+    assert_eq!(refused.status(), Some(503), "it runs where nothing answers: {refused}");
+    assert_eq!(raw(&a.engine, "GET", "/v1/containers/mid", serde_json::Value::Null).await.0, 404, "not started here");
+    let ended = celld.destroy("mid", None).await.unwrap();
+    assert!(ended.destroyed, "{ended:?}");
+    assert_eq!(placer.read(|bk| bk.engine_of("mid").map(str::to_string)), None);
+
+    // mac-b answers: its stray is destroyed, what the book places stays
+    wire.cut.send_replace(false);
+    until_reach(&celld, "mac-b", "up", WAIT).await;
+    let (_, mid) = raw(&b.engine, "GET", "/v1/containers/mid", serde_json::Value::Null).await;
+    assert_eq!((mid["running"].as_bool(), mid["exit"]["destroyed"].as_bool()), (Some(false), Some(true)), "{mid}");
+    assert!(mid["exit"]["error"].as_str().unwrap_or("").contains("stray"), "{mid}");
+    let (_, kept) = raw(&b.engine, "GET", "/v1/containers/kept", serde_json::Value::Null).await;
+    assert_eq!(kept["running"].as_bool(), Some(true), "{kept}");
+    assert_eq!(running(&celld).await, ["slow", "kept"]);
+    drop(placer);
+    second.shutdown_background();
     let _ = std::fs::remove_dir_all(&dir);
 }

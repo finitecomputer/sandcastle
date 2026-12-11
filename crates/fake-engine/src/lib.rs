@@ -269,6 +269,11 @@ async fn route(state: Arc<Mutex<State>>, mut req: Request<Incoming>) -> Response
             };
             json(200, &exit)
         }
+        // the engine's balloon reclaim: nothing to give back in a double
+        (&Method::POST, ["v1", "containers", name, "reclaim"]) => match state.lock().expect("state").containers.get(*name) {
+            Some(c) if c.info.running => json(200, &serde_json::json!({ "freeKibBefore": 0, "freeKibAfter": 0 })),
+            _ => error(404, "not_found", &format!("no container {name} running")),
+        },
         (&Method::GET, ["v1", "containers", name, "logs"]) => match state.lock().expect("state").containers.get(*name) {
             Some(c) => json(200, &serde_json::json!({ "stdout": c.log.join("\n"), "stderr": "" })),
             None => error(404, "not_found", &format!("no container {name}")),
@@ -479,11 +484,16 @@ where
             }
             let mut d = Decoder::default();
             let mut buf = vec![0u8; 64 << 10];
-            // Bounded by stdin: its EOF, a signal, the client leaving, or
-            // EXEC_IDLE without any.
+            // Bounded by stdin: its EOF (an empty frame, or the client's
+            // write side shut, as the engine reads either), a signal, the
+            // client leaving, or EXEC_IDLE without any.
             'read: loop {
                 let n = match tokio::time::timeout(EXEC_IDLE, r.read(&mut buf)).await {
-                    Ok(Ok(0) | Err(_)) => break,
+                    Ok(Ok(0)) => {
+                        let _ = w.write_all(&exited(0)).await;
+                        break;
+                    }
+                    Ok(Err(_)) => break,
                     Ok(Ok(n)) => n,
                     Err(_) => {
                         let _ = w.write_all(&exited(0)).await;

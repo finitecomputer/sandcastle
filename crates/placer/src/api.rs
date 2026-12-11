@@ -3,12 +3,13 @@
 //! engine it runs on, as they came. These differ:
 //!
 //! - `start` chooses the engine (`book::choose`), pulling a pinned image
-//!   onto one that lacks it, and places the container there; a refusal
-//!   for room (429) moves on to the next engine;
+//!   onto one that lacks it, and places the container there before it
+//!   asks; a refusal for room (429), or no answer, moves on to the next;
 //! - `wait` on another machine is held through a dropped connection, and
-//!   ends as a crash (`signal: 9`) when that machine counts as gone;
-//! - `destroy` of a container whose machine doesn't answer fences it
-//!   there and answers as destroyed;
+//!   ends when the book no longer places that run there: as a crash
+//!   (`signal: 9`) when that machine counts as gone;
+//! - `destroy` of a container whose machine doesn't answer ends its
+//!   placement (the copy there is a stray) and answers as destroyed;
 //! - `exec` on another machine goes over its node's WebSocket, bridged to
 //!   the engine's framed stream;
 //! - lists (`containers`, `snapshots`) are every answering engine's; a
@@ -86,20 +87,21 @@ fn path_of(parts: &hyper::http::request::Parts) -> String {
     parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into())
 }
 
-/// How a container fenced on `engine` ended, for a `wait` on it: a crash
-/// when its machine went away (its platform starts it again, from its
-/// save); a destroy when it was fenced for another reason.
-fn fenced_exit(p: &Placer, name: &str) -> Exit {
-    let engine = p.read(|b| b.fenced.iter().find(|(_, n)| n.contains(name)).map(|(e, _)| e.clone()));
-    match engine.as_deref().and_then(|e| p.engine(e)) {
-        Some(e) if e.reach() == Reach::Gone => Exit {
-            code: None,
-            signal: Some(9),
-            destroyed: false,
-            error: Some(format!("sandcastle-placer: {} went away: no answer for {} s", e.id, p.config.gone_after_s)),
-        },
-        _ => Exit { code: None, signal: None, destroyed: true, error: Some("sandcastle-placer: fenced: destroyed where it ran once that machine answers".into()) },
+/// How a run on `e` ended that the book no longer places there, for a
+/// `wait` on it: a crash when its machine went away (its platform starts
+/// it again, from its save); destroyed otherwise (its placement ended
+/// while that machine didn't answer).
+fn ended_exit(p: &Placer, e: &Engine) -> Exit {
+    if e.reach() == Reach::Gone {
+        return Exit { code: None, signal: Some(9), destroyed: false, error: Some(format!("sandcastle-placer: {} went away: no answer for {} s", e.id, p.config.gone_after_s)) };
     }
+    Exit { code: None, signal: None, destroyed: true, error: Some(format!("sandcastle-placer: its placement on {} ended; destroyed there once it answers", e.id)) }
+}
+
+/// A run another machine's engine no longer knows: it restarted, and its
+/// VMs ended with it.
+fn lost_exit(e: &Engine) -> Exit {
+    Exit { code: None, signal: Some(9), destroyed: false, error: Some(format!("sandcastle-placer: {}'s engine no longer knows it: it restarted", e.id)) }
 }
 
 pub async fn route(p: Arc<Placer>, req: Request<Incoming>) -> Response<Body> {
@@ -174,13 +176,13 @@ fn health(p: &Placer) -> Response<Body> {
     let mut each = vec![];
     for e in &p.engines {
         let s = e.status.borrow().clone();
-        let (placed, fenced) = p.read(|b| b.count_on(&e.id));
+        let placed = p.read(|b| b.count_on(&e.id));
         let h = s.health.clone().unwrap_or_default();
         if s.reach == Reach::Up {
-            vms += h.vms;
-            memory_mib += h.memory_mib;
-            vms_max = vms_max.zip(h.vms_max).map(|(a, b)| a + b);
-            memory_mib_max = memory_mib_max.zip(h.memory_mib_max).map(|(a, b)| a + b);
+            vms = vms.saturating_add(h.vms);
+            memory_mib = memory_mib.saturating_add(h.memory_mib);
+            vms_max = vms_max.zip(h.vms_max).map(|(a, b)| a.saturating_add(b));
+            memory_mib_max = memory_mib_max.zip(h.memory_mib_max).map(|(a, b)| a.saturating_add(b));
         }
         each.push(serde_json::json!({
             "id": e.id,
@@ -191,7 +193,6 @@ fn health(p: &Placer) -> Response<Body> {
             "memory_mib": h.memory_mib,
             "memory_mib_max": h.memory_mib_max,
             "placed": placed,
-            "fenced": fenced,
             "error": s.error,
         }));
     }
@@ -214,8 +215,7 @@ fn answering(p: &Placer) -> Vec<&Engine> {
     p.engines.iter().filter(|e| e.local() || e.reach() == Reach::Up).collect()
 }
 
-/// Every answering engine's containers, but for copies the book says
-/// don't count: fenced there, or placed elsewhere.
+/// Every answering engine's containers, but for its strays.
 async fn list(p: &Placer) -> Response<Body> {
     let engines = answering(p);
     let lists = futures_util::future::join_all(engines.iter().map(|e| e.json::<Vec<serde_json::Value>>(Method::GET, "/v1/containers", None, Some(CALL_WAIT)))).await;
@@ -224,7 +224,8 @@ async fn list(p: &Placer) -> Response<Body> {
         match l {
             Ok(l) => out.extend(l.into_iter().filter(|c| {
                 let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                p.read(|b| !b.is_fenced_on(name, &e.id) && b.engine_of(name).is_none_or(|on| on == e.id))
+                let running = c.get("running").and_then(|r| r.as_bool()).unwrap_or(true);
+                p.read(|b| b.counts_on(name, &e.id, running))
             })),
             // this machine's engine refuses as it would; another's is left out
             Err(err) if e.local() => return refused(err, e),
@@ -311,12 +312,6 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
             Err(err) => return refused(err, e),
         }
     }
-    // a fenced copy where one answers goes before it starts anywhere
-    for e in &p.engines {
-        if (e.local() || e.reach() == Reach::Up) && p.read(|b| b.is_fenced_on(name, &e.id)) {
-            p.destroy_fenced(name, e).await;
-        }
-    }
     let engines: Vec<&Engine> = if let Some(snap) = &spec.container_snapshot {
         match snapshot_owner(p, &snap.id).await {
             Ok(e) => vec![e],
@@ -328,7 +323,6 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
     } else {
         answering(p)
     };
-    let engines: Vec<&Engine> = engines.into_iter().filter(|e| !p.read(|b| b.is_fenced_on(name, &e.id))).collect();
     let image = spec.image.clone();
     let held: Vec<bool> = match &image {
         Some(i) => futures_util::future::join_all(engines.iter().map(|e| holds(e, i))).await,
@@ -353,23 +347,36 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
                 continue;
             }
         }
+        // placed before it is asked: whatever becomes of the start, and of
+        // the placer, the book knows where a copy may run
+        if let Err(err) = p.write(|bk| bk.place(name, &e.id, spec.handler.clone(), 0)) {
+            return error(503, "exhausted", &format!("sandcastle-placer: {err}"));
+        }
         match e.call_whole(Method::POST, &path, body.clone(), Some(START_WAIT)).await {
             Ok((s, b)) if s < 300 => {
                 let started = serde_json::from_slice::<Info>(&b).map(|i| i.started_at_ms).unwrap_or(0);
-                if let Err(err) = p.write(|bk| bk.place(name, &e.id, spec.handler.clone(), started)) {
-                    let _ = e.json::<serde_json::Value>(Method::POST, &format!("/v1/containers/{name}/destroy"), Some(serde_json::json!({})), Some(CALL_WAIT)).await;
-                    return error(503, "exhausted", &format!("sandcastle-placer: {err}"));
+                // its own placement, written before, unless its machine
+                // counted as gone meanwhile: then the copy there is a stray
+                let kept = p.write(|bk| bk.engine_of(name) == Some(e.id.as_str()) && bk.place(name, &e.id, spec.handler.clone(), started).is_ok());
+                if kept {
+                    eprintln!("sandcastle-placer: {name}: started on {}", e.id);
+                    return answer(s, b);
                 }
-                eprintln!("sandcastle-placer: {name}: started on {}", e.id);
-                return answer(s, b);
+                eprintln!("sandcastle-placer: {name}: started on {}, which went away meanwhile; a stray there", e.id);
+                refusal = Some(unanswered(e, "it went away while the start was under way"));
             }
-            Ok((429, b)) => refusal = Some(answer(429, b)),
-            Ok((s, b)) => return answer(s, b),
+            Ok((s, b)) => {
+                p.write(|bk| bk.forget(name, &e.id));
+                if s != 429 {
+                    return answer(s, b);
+                }
+                refusal = Some(answer(429, b));
+            }
             Err(Unanswered(err)) => {
-                // it may have started there: fenced, so it can't count, and
-                // destroyed once that engine answers
-                eprintln!("sandcastle-placer: {name}: starting it on {}: {err}; fenced there", e.id);
-                let _ = p.write(|bk| bk.fence(name, &e.id));
+                // it may start there yet: placed elsewhere, or nowhere, it
+                // is a stray there, destroyed once that engine answers
+                eprintln!("sandcastle-placer: {name}: starting it on {}: {err}", e.id);
+                p.write(|bk| bk.forget(name, &e.id));
                 refusal = Some(unanswered(e, &err));
             }
         }
@@ -384,11 +391,17 @@ async fn destroy(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Respons
     };
     let _g = p.lock_name(name).await;
     let Some(e) = p.locate(name).await else {
-        if p.read(|b| b.is_fenced(name)) {
-            return json(200, &fenced_exit(p, name));
-        }
         return error(404, "not_found", &format!("no container {name}"));
     };
+    // another machine that doesn't answer: its placement ends now, and
+    // the copy there is a stray, destroyed once it does
+    let ended_here = |err: &str| {
+        p.write(|bk| bk.forget(name, &e.id));
+        json(200, &Exit { code: None, signal: None, destroyed: true, error: Some(format!("sandcastle-placer: {} does not answer ({err}); destroyed there once it does", e.id)) })
+    };
+    if !e.local() && e.reach() != Reach::Up {
+        return ended_here(e.reach().as_str());
+    }
     let wait = if e.local() { None } else { Some(CALL_WAIT) };
     match e.call_whole(Method::POST, &format!("/v1/containers/{name}/destroy"), body, wait).await {
         Ok((s, b)) => {
@@ -397,61 +410,70 @@ async fn destroy(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Respons
             }
             answer(s, b)
         }
-        Err(Unanswered(err)) if !e.local() => {
-            if let Err(full) = p.write(|bk| bk.fence(name, &e.id)) {
-                return error(503, "exhausted", &format!("sandcastle-placer: {} did not answer ({err}), and {full}", e.id));
-            }
-            e.nudge();
-            json(200, &Exit { code: None, signal: None, destroyed: true, error: Some(format!("sandcastle-placer: {} did not answer ({err}); destroyed there once it does", e.id)) })
-        }
+        Err(Unanswered(err)) if !e.local() => ended_here(&err),
         Err(Unanswered(err)) => unanswered(e, &err),
     }
 }
 
 /// A container's end. On another machine it is held while that machine
-/// doesn't answer: asked again when the connection is cut, and ended as
-/// `fenced_exit` once the book no longer places it there.
+/// doesn't answer (or its node can't reach its engine): asked again when
+/// the connection is cut, and ended as `ended_exit` once the book no
+/// longer places this run there. It never follows a later run.
 async fn wait(p: &Arc<Placer>, name: &str) -> Response<Body> {
     let path = format!("/v1/containers/{name}/wait");
-    // Bounded by the container's run, or by its machine counting as gone
-    // (`gone_after`), which fences it.
-    loop {
-        let Some(e) = p.locate(name).await else {
-            if p.read(|b| b.is_fenced(name)) {
-                return json(200, &fenced_exit(p, name));
-            }
-            return error(404, "not_found", &format!("no container {name}"));
-        };
-        if e.local() {
-            return match e.call(Method::GET, &path, Bytes::new(), None).await {
-                Ok(resp) => resp.map(streamed),
+    // subscribed before the book is read: no change between is missed
+    let mut changes = p.changes.subscribe();
+    let Some(run) = p.read(|b| b.placement(name).cloned()) else {
+        // placed nowhere: an end an engine keeps, as it keeps it
+        return match p.locate(name).await {
+            Some(e) => match e.call_whole(Method::GET, &path, Bytes::new(), Some(CALL_WAIT)).await {
+                Ok((s, b)) => answer(s, b),
                 Err(Unanswered(err)) => unanswered(e, &err),
-            };
+            },
+            None => error(404, "not_found", &format!("no container {name}")),
+        };
+    };
+    let e = p.engine(&run.engine).expect("the book names configured engines");
+    if e.local() {
+        return match e.call(Method::GET, &path, Bytes::new(), None).await {
+            Ok(resp) => resp.map(streamed),
+            Err(Unanswered(err)) => unanswered(e, &err),
+        };
+    }
+    let mut status = e.status.subscribe();
+    let still = || p.read(|b| b.placement(name).is_some_and(|now| now.engine == run.engine && now.started_at_ms == run.started_at_ms));
+    // Bounded by the run, or by its machine counting as gone (`gone_after`),
+    // which ends its placement.
+    loop {
+        if !still() {
+            return json(200, &ended_exit(p, e));
         }
-        let mut status = e.status.subscribe();
-        let still_there = || p.read(|b| b.engine_of(name) == Some(e.id.as_str()));
         let call = e.call_whole(Method::GET, &path, Bytes::new(), None);
         tokio::pin!(call);
         let ended = loop {
             tokio::select! {
                 r = &mut call => break Some(r),
-                changed = status.changed() => if changed.is_err() || !still_there() { break None },
+                _ = changes.changed() => if !still() { break None },
+                _ = status.changed() => if !still() { break None },
             }
         };
-        match ended {
+        let why = match ended {
+            None => continue,
+            Some(Ok((404, _))) => return json(200, &lost_exit(e)),
+            // its node answers, but its engine doesn't
+            Some(Ok((s @ (502 | 503), _))) => format!("its node answered {s}"),
             Some(Ok((s, b))) => return answer(s, b),
-            Some(Err(Unanswered(err))) => {
-                eprintln!("sandcastle-placer: {name}: its wait on {}: {err}; asking again", e.id);
-                let again = tokio::time::sleep(WAIT_AGAIN);
-                tokio::pin!(again);
-                loop {
-                    tokio::select! {
-                        _ = &mut again => break,
-                        changed = status.changed() => if changed.is_err() || !still_there() { break },
-                    }
-                }
+            Some(Err(Unanswered(err))) => err,
+        };
+        eprintln!("sandcastle-placer: {name}: its wait on {}: {why}; asking again", e.id);
+        let again = tokio::time::sleep(WAIT_AGAIN);
+        tokio::pin!(again);
+        loop {
+            tokio::select! {
+                _ = &mut again => break,
+                _ = changes.changed() => if !still() { break },
+                _ = status.changed() => if !still() { break },
             }
-            None => {}
         }
     }
 }
@@ -522,13 +544,20 @@ async fn bridge(platform: hyper::upgrade::OnUpgrade, ws: tokio_tungstenite::WebS
         }
         let _ = pw.shutdown().await;
     };
+    // The platform's side ending is the end of its input, as on this
+    // machine: stdin is closed there (an empty stdin frame, which the
+    // engine ignores once stdin is closed) and the output still comes, to
+    // its last frame. So this never ends the exchange; `to_platform` does.
     let to_node = async move {
         let mut d = Decoder::default();
         let mut buf = vec![0u8; 64 << 10];
         // Bounded by the platform's side: its end, or a frame that doesn't read.
         loop {
             let n = match pr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(Message::Binary(exec_stream::encode(Stream::Stdin, b"").into())).await;
+                    break;
+                }
                 Ok(n) => n,
             };
             d.push(&buf[..n]);
@@ -536,18 +565,21 @@ async fn bridge(platform: hyper::upgrade::OnUpgrade, ws: tokio_tungstenite::WebS
                 match d.next_frame() {
                     Ok(Some((s, payload))) => {
                         if tx.send(Message::Binary(exec_stream::encode(s, &payload).into())).await.is_err() {
-                            return;
+                            return std::future::pending().await;
                         }
                     }
                     Ok(None) => break,
                     Err(_) => {
+                        // the node ends the exchange, and `to_platform` with it
                         let _ = tx.close().await;
-                        return;
+                        return std::future::pending().await;
                     }
                 }
             }
         }
-        let _ = tx.close().await;
+        // kept open: the node's output still comes over it
+        let _keep = tx;
+        std::future::pending::<()>().await
     };
     tokio::select! {
         _ = to_platform => {}

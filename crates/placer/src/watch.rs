@@ -1,13 +1,12 @@
 //! How the placer watches its engines (docs/placer.md, Machines that go
 //! away). Each is probed (`GET /v1/health`) every `probe_every`:
 //!
-//! - one that answers after it didn't (or for the first time) is set
-//!   against the book first (`Placer::reconcile`), its fenced containers
-//!   destroyed, and only then is it up: a candidate for starts;
-//! - one that is up has what is fenced on it destroyed, each probe;
+//! - each answer sets what it runs against the book (`Placer::reconcile`):
+//!   its strays destroyed. One that answers after it didn't (or for the
+//!   first time) is up, a candidate for starts, only once that is done;
 //! - one that doesn't answer is unreachable, its containers still its own;
 //!   past `gone_after` without an answer another machine's is gone: its
-//!   containers are fenced, and their held waits end as a crash.
+//!   placements end, and their held waits end as a crash.
 //!
 //! This machine's engine is never gone: the placer runs beside it, and its
 //! VMs end with it.
@@ -49,12 +48,8 @@ pub async fn probe(p: &Arc<Placer>, i: usize) -> bool {
         Ok(h) => {
             let was = e.reach();
             e.status.send_modify(|s| s.health = Some(h));
-            if was == Reach::Up {
-                e.status.send_modify(|s| s.error = None);
-                p.apply_fences(e).await;
-                return true;
-            }
-            match p.reconcile(e).await {
+            match p.reconcile(e, was != Reach::Up).await {
+                Ok(()) if was == Reach::Up => e.status.send_modify(|s| s.error = None),
                 Ok(()) => {
                     e.status.send_modify(|s| {
                         s.reach = Reach::Up;
@@ -88,12 +83,13 @@ pub async fn probe(p: &Arc<Placer>, i: usize) -> bool {
     }
 }
 
-/// Every container on engine `i` fenced: its machine went away.
+/// Engine `i`'s machine went away: its placements end, and what it runs
+/// is a stray when it answers again.
 pub fn gone(p: &Placer, i: usize) {
     let e = &p.engines[i];
-    let names = p.write(|b| b.fence_engine(&e.id));
     e.status.send_modify(|s| s.reach = Reach::Gone);
-    eprintln!("sandcastle-placer: {}: gone, no answer for {} s; fenced: {}", e.id, p.config.gone_after_s, if names.is_empty() { "none".into() } else { names.join(", ") });
+    let names = p.write(|b| b.forget_engine(&e.id));
+    eprintln!("sandcastle-placer: {}: gone, no answer for {} s; its containers end: {}", e.id, p.config.gone_after_s, if names.is_empty() { "none".into() } else { names.join(", ") });
 }
 
 /// Watches engine `i` for the placer's life.
