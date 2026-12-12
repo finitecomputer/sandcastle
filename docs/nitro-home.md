@@ -188,7 +188,10 @@ which step failed, and its log is on the disk).
   A line's text is never what is counted, so a message that carries a
   path or a person's words names nothing on the console.
   `host/console-test.sh` checks each of these, and that `entry.sh` says
-  nothing but through `console.sh`.
+  nothing but through `console.sh`. `host/boot-test.sh` boots `entry.sh`
+  whole in a container, every program it starts a stand-in whose lines
+  carry a canary, and reads its console as the parent does: each line is a
+  `home: ` line, none has the canary, and the canary is on the home's disk.
 
 `host/home-status.sh` (on a parent, as root) answers JSON for each home
 unit on it (state, restarts, slot, time to serve, door accounts, last
