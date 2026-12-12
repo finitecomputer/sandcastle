@@ -162,21 +162,38 @@ the same PCR0 as the image's own boot.
 
 ## Logs and numbers
 
-The parent sees the home's console. A home with no exec says how it is in
-numbers there, never in anyone's words:
+The parent sees the home's console: sandcastle's guest sends it every line
+of the home's stdout and stderr. So the console carries the home's own
+`home: …` lines alone, its steps and counts, never anyone's words
+(`host/console.sh`). Every other line, each program's own, goes to a file
+inside the home: a tmpfs until the data disk opens, then `log/` on that
+encrypted disk. Each service starts with the console's descriptor closed.
+celld's log, its cells' `console.log` lines among it, never reaches the
+parent; nor do a failed deploy's or migration's words (the console says
+which step failed, and its log is on the disk).
 
 - **at each boot:** its steps and their times, how many accounts its door
   holds, the bucket's migration (objects, bytes), and its time to serve;
 - **a line a minute** (`home: stats {…}`): resident cells, the isolates'
   census (cells, heap and external bytes, requests), the deployment's
   version and generation, memory, load, the data disk's use, celld's RSS,
-  and celld's WARN and ERROR lines since the last minute, counted by their
-  event's name.
+  the computer starts the bridge refused, and celld's WARN and ERROR lines
+  since the last minute, counted:
+  - celld's own lines by their event's name, when it is one of celld's own
+    (`celld-events` in the image, which `home-build.sh` takes from celld's
+    source at its pin), and any other as `other`;
+  - a cell's `console.warn` and `console.error` lines as `app.warn` and
+    `app.error`, by their level alone.
+
+  A line's text is never what is counted, so a message that carries a
+  path or a person's words names nothing on the console.
+  `host/console-test.sh` checks each of these, and that `entry.sh` says
+  nothing but through `console.sh`.
 
 `host/home-status.sh` (on a parent, as root) answers JSON for each home
 unit on it (state, restarts, slot, time to serve, door accounts, last
-stats, the last hour's boots, failures, error lines and refused computer
-starts), the computers' engine (its health: VMs and memory), the Nitro
+stats, the last hour's boots and failures, and its stats lines' warnings
+and errors and refused computer starts, summed), the computers' engine (its health: VMs and memory), the Nitro
 pool (CPUs, memory and PCIe slots free) and the host. `host/nitro-status.sh`
 asks every parent listed on the operator's machine and prints a line per
 home and per parent (`--json` for the whole).
