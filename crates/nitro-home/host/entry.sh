@@ -14,8 +14,12 @@
 #   4. The data disk (/dev/vdd) opened: dm-crypt under a key from KMS, its
 #      wrapped form in the disk's first block; a new disk gets a new key
 #      and a filesystem.
-#   5. OpenBao in memory, seeded from the bundle: the node's secrets
-#      backend, its token for celld minted fresh, its root token revoked.
+#   5. The home's own secrets made (src/made.rs), none on the operator's
+#      machine: two lasting, of the home's own key (KMS's, made at its
+#      first boot, kept wrapped beside its bucket's counter), the rest new
+#      each boot. Then OpenBao in memory, seeded from the bundle and them:
+#      the node's secrets backend, its token for celld minted fresh, its
+#      root token revoked.
 #   6. macrofiche, the identity door (people's own passkeys), and the
 #      front door's certificate check.
 #   7. celld: the release deployed to the fleet bucket when it changed,
@@ -168,8 +172,107 @@ stop_all() {
 }
 trap 'say stopping; if stop_all; then say stopped; else say "stopped, its data disk left open (held)"; fi; exit 0' TERM INT
 
-# 5. OpenBao, in memory: the node's secrets backend (celld reads the
-# Secrets Store's bindings from it), seeded from the bundle at each boot
+# 5. the home's own secrets, made here, never on the operator's machine
+# (src/made.rs): the cell's host secret and the fleet bucket's seal key,
+# both of the home's own key, and the boot's own (the door's secret, the
+# cell's secret at the door, the code store's key). The home's key is a
+# data key KMS made at the home's first boot, released only to its image.
+# Its wrapped form is kept beside the bucket's counter (its own IAM user's,
+# outside the fleet prefix the bucket's migration copies), and the key
+# itself on this disk, so a wake asks nothing more. A new disk takes it
+# from beside the counter; with none there, a key is made only while the
+# home holds no data: one made again would open nothing the first sealed,
+# so a home whose key is gone is refused, nothing made.
+[ ! -e "$S/bucket-seal.json" ] || die "the bundle holds a bucket seal made outside the home (a release rendered before the home made its own): refused"
+[ -s "$S/bucket-counter.json" ] || die "the bundle holds no bucket-counter.json"
+counter_bucket=$(jq -r '.bucket | ltrimstr("s3://") | split("/")[0]' "$S/bucket-counter.json")
+counter_region=$(jq -r .region "$S/bucket-counter.json")
+counter_name=$(jq -r .name "$S/bucket-counter.json")
+case "$counter_name" in */*) kept_in=${counter_name%/*}/ ;; *) kept_in= ;; esac
+fleet=${HOME_BUCKET#s3://}
+fleet_bucket=${fleet%%/*}
+case "$fleet" in */*) fleet_prefix=${fleet#*/}/ ;; *) fleet_prefix= ;; esac
+# curl's config line for <who>'s credentials: the counter's own IAM user,
+# or the fleet bucket's
+s3_user() {
+    case "$1" in
+        counter) jq -r '"user = \"\(.access_key_id):\(.secret_access_key)\""' "$S/bucket-counter.json" ;;
+        fleet) printf 'user = "%s:%s"\n' "$(cat "$S/aws/access-key-id")" "$(cat "$S/aws/secret-access-key")" ;;
+    esac
+}
+# <who> <method> <key> <out> [curl args]: a call on <who>'s bucket (<key>
+# may be a query), its credentials given to curl on stdin, never on a
+# command line; its HTTP status printed, or 000 when curl itself failed
+s3() {
+    local who=$1 m=$2 k=$3 o=$4 b r code
+    shift 4
+    case "$who" in counter) b=$counter_bucket r=$counter_region ;; *) b=$fleet_bucket r=$HOME_REGION ;; esac
+    code=$(s3_user "$who" | curl -sS -K - -m 20 --aws-sigv4 "aws:amz:$r:s3" -X "$m" -o "$o" -w '%{http_code}' "$@" "https://$b.s3.$r.amazonaws.com/$k" 2>/dev/null) || code=000
+    echo "$code"
+}
+# <who> <prefix>: 0 when <who>'s bucket holds nothing under <prefix>
+s3_empty() {
+    local code
+    code=$(s3 "$1" GET "?list-type=2&max-keys=1&prefix=${2//\//%2F}" /run/fragment-home/listed)
+    [ "$code" = 200 ] || die "the $1 bucket could not be listed ($code)"
+    grep -q '<KeyCount>0</KeyCount>' /run/fragment-home/listed
+}
+key=/run/fragment-home/home.key
+wrapped=/run/fragment-home/home-key.wrapped
+# 0 when the wrapped key beside the counter is read into $wrapped. One
+# missing answers 404, or 403 to a reader that may list only its own
+# prefix: either is "none here", for the listing to decide
+kept() {
+    kept_code=$(s3 counter GET "${kept_in}home-key" $wrapped)
+    case "$kept_code" in
+        200) return 0 ;;
+        403|404) rm -f $wrapped; return 1 ;;
+        *) die "the home's key could not be read from beside its bucket's counter ($kept_code)" ;;
+    esac
+}
+# the key KMS releases for the one read, into $key (nitro-key makes its
+# file new, never over one)
+woken() {
+    rm -f $key
+    /usr/local/bin/nitro-key wake --wrapped "$(cat $wrapped)" --out $key > /dev/null || die "the home's key: KMS released nothing"
+    key_from="its bucket's"
+}
+if [ -s $STATE/home.key ]; then
+    key_from="this disk's"
+elif kept; then
+    woken
+elif ! { s3_empty counter "$kept_in" && s3_empty fleet "$fleet_prefix"; }; then
+    # the home holds something: its key, if another start of it kept one
+    # since the read above; otherwise none is made over its data
+    kept || die "the home's key is not beside its bucket's counter ($kept_code), and the home holds data: refused, no key made"
+    woken
+else
+    /usr/local/bin/nitro-key new --out $key > /run/fragment-home/home-key.json || die "a new home's key"
+    jq -r '.wrapped // empty' /run/fragment-home/home-key.json > $wrapped
+    [ -s $wrapped ] || die "KMS gave no wrapped key for the home"
+    # kept before anything is sealed with it, and never over another
+    code=$(s3 counter PUT "${kept_in}home-key" /dev/null -H 'If-None-Match: *' --data-binary @$wrapped)
+    case "$code" in
+        200) key_from=new ;;
+        # another start of this home kept one first: that one
+        412) kept || die "the home's key: kept by another start, and not read back ($kept_code)"; woken ;;
+        *) die "the home's new key could not be kept beside its bucket's counter ($code)" ;;
+    esac
+fi
+if [ "$key_from" != "this disk's" ]; then
+    # whole or not at all: a disk holding part of a key would refuse
+    # every wake after
+    install -m 600 $key $STATE/home.key.new && sync $STATE/home.key.new && mv -f $STATE/home.key.new $STATE/home.key || die "the home's key could not be kept on its disk"
+    rm -f $key /run/fragment-home/home-key.json $wrapped /run/fragment-home/listed
+fi
+install -m 600 $STATE/home.key /run/fragment-home/home.key
+/usr/local/bin/nitro-home-guest made --key-file /run/fragment-home/home.key --out "$S" > /dev/null || die "the home's own secrets"
+jq --rawfile h "$S/door-client.sha256" '.clients[0].client_secret_sha256 = $h' $R/door.json > /run/fragment-home/door.json || die "the door's config"
+say "secrets made (the home's key: $key_from)"
+
+# OpenBao, in memory: the node's secrets backend (celld reads the Secrets
+# Store's bindings from it), seeded at each boot from the bundle and what
+# the home made
 cat $R/hosts >> /etc/hosts
 root=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 BAO_DEV_ROOT_TOKEN_ID=$root /usr/local/bin/bao server -dev -dev-listen-address=127.0.0.1:8200 -dev-no-store-token > $LOG/bao.log 2>&1 3>&- &
@@ -189,7 +292,7 @@ say "openbao seeded ($(ls "$S"/store | wc -l) secrets)"
 # 6. the services beside celld
 /usr/local/bin/macrofiche serve --config $R/macrofiche.json > $LOG/macrofiche.out 2> $LOG/macrofiche.log 3>&- &
 pids+=($!)
-/usr/local/bin/fragment-identity-door --config $R/door.json 2> $LOG/door.log 3>&- &
+/usr/local/bin/fragment-identity-door --config /run/fragment-home/door.json 2> $LOG/door.log 3>&- &
 pids+=($!)
 /usr/local/bin/nitro-home-guest ask --listen 127.0.0.1:8805 --platform "$HOME_PLATFORM" --suffix "$HOME_SUFFIX" --cell 127.0.0.1:8080 2> $LOG/ask.log 3>&- &
 pids+=($!)
@@ -224,8 +327,8 @@ esac
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 AWS_ACCESS_KEY_ID=$(cat "$S/aws/access-key-id")
 AWS_SECRET_ACCESS_KEY=$(cat "$S/aws/secret-access-key")
-[ -f "$S/bucket-seal.json" ] || die "the bundle holds no bucket-seal.json"
-install -m 600 "$S/bucket-seal.json" /run/fragment-home/bucket-seal.json
+# its seal: the home's key's, and the counter's place and credentials
+jq -n --rawfile k "$S/bucket-seal.key" --slurpfile c "$S/bucket-counter.json" '{key: ($k | rtrimstr("\n")), counter: $c[0]}' > /run/fragment-home/bucket-seal.json || die "the bucket's seal"
 export CELLD_BUCKET_SEAL=/run/fragment-home/bucket-seal.json
 SEALED=$HOME_BUCKET/sealed
 # Once this disk has seen the bucket sealed, a wake skips asking it again

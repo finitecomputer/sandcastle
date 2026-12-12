@@ -36,7 +36,7 @@ only the home holds the bucket's credentials.
 | The cell | fragment master's release build. The home deploys it to the bucket at boot whenever its release changed | The bucket |
 | The identity door | fragment's `crates/identity-door` in its passkey mode, at `<platform>/__door`, playing WorkOS's endpoints to the cell | The encrypted disk (accounts, public keys, hashes) |
 | macrofiche | The fragments' git, the code-store contract, at `<platform>/__git` (the CLI and computers reach it there) | The encrypted disk |
-| OpenBao | celld's secrets backend, in memory (`-dev`), seeded from the sealed bundle at each boot; its root token is revoked once the cell's is minted | Memory |
+| OpenBao | celld's secrets backend, in memory (`-dev`), seeded at each boot from the sealed bundle and the secrets the home makes; its root token is revoked once the cell's is minted | Memory |
 | Caddy | The front door: TLS ended here, its certificates got by TLS-ALPN-01 (the platform's at the start, a fragment's on its first visit, once `nitro-home-guest ask` says the cell holds that name) | The encrypted disk |
 
 ## A boot
@@ -78,7 +78,8 @@ The workload (`host/entry.sh`) then:
    written only in part) is refused, and nothing on it is erased: the
    home stays down until its first block is blanked, which gives up what
    the disk held. A blank first block still reads as a new disk;
-5. seeds OpenBao, then starts macrofiche, the door and the certificate
+5. makes its own secrets ("Secrets", below), seeds OpenBao with them and
+   the bundle's, then starts macrofiche, the door and the certificate
    check;
 6. deploys the release to the bucket when it changed, then starts celld;
 7. starts Caddy last, once what it lets in is ready behind it.
@@ -111,13 +112,41 @@ The key's policy:
   inside an envelope to the document's key. `nitro-key` takes that answer
   only from KMS's own TLS, which ends in the guest.
 
-The bundle holds:
+The bundle holds only what is given from outside:
 
-- the cell's store secrets: the host secret, the code store's key, the
-  door client's secret and the model key;
-- the door's own secret;
+- the model key (the cell's store secret for its model route);
 - the fleet bucket's credentials, for an IAM user whose policy names that
-  bucket alone, so the parent's role cannot reach it.
+  bucket alone, so the parent's role cannot reach it;
+- the bucket counter's place and credentials (`bucket-counter.json`), for
+  another IAM user, which reaches `homes/<name>/` in the counter bucket
+  alone.
+
+Every secret of the home's own is made in the home, never on the
+operator's machine (`src/made.rs`, `nitro-home-guest made`):
+
+- **Lasting:** the cell's host secret (what the cell seals its stored
+  values with) and the fleet bucket's seal key (celld's
+  `CELLD_BUCKET_SEAL`, with the counter's place). Each is HKDF-SHA256,
+  under a label of its own, of the home's key: a data key KMS makes at the
+  home's first boot (`nitro-key new`), released only to its image. Its
+  wrapped form is kept beside the bucket's counter
+  (`homes/<name>/home-key`, outside the fleet prefix the bucket's
+  migration copies, written only where none is), and the key itself on
+  the encrypted disk, so a wake asks nothing more. A new disk takes it
+  from beside the counter (`nitro-key wake`). With none there, a key is
+  made only while the home holds no data, in the fleet prefix or beside
+  the counter: one made again would open nothing the first sealed, so a
+  home whose key is gone is refused, and nothing is made.
+- **New each boot,** since nothing they sign outlives a restart: the
+  door's own secret (its sign-in flows and states, ten minutes at most),
+  the cell's secret at the door (its `WORKOS_KEY`; the door's config gets
+  its SHA-256 at boot), and the code store's key (the cell's tokens for
+  macrofiche, fifteen minutes at most; macrofiche reads the public half
+  from its file). A restart in the middle of a sign-in asks the person to
+  start it again.
+
+A bundle that holds a secret the home makes (a release rendered before
+the home made its own) is refused.
 
 `cargo xtask home render` (fragment, `nitro/m1-home-render`, a draft until
 a home runs the self-hosted box) writes what the image carries and what
@@ -244,11 +273,12 @@ run that stopped is run again to finish):
 2. **its key** (KMS, tagged): admins seal with it and never open; the
    parent's role opens it only for the home's own image, which the first
    deploy pins (until then, no image);
-3. **its bucket's credentials:** an IAM user that reaches the prefix
+3. **its buckets' credentials:** an IAM user that reaches the prefix
    `<name>/` of the fleet bucket and nothing else (its list limited to that
-   prefix too), and the bucket's seal (celld#30): a new key, and a counter
-   at `homes/<name>/bucket` in the counter bucket, behind an IAM user of
-   its own;
+   prefix too), and the bucket's counter (celld#30) at
+   `homes/<name>/bucket` in the counter bucket, behind an IAM user of its
+   own that reaches `homes/<name>/` alone. The bucket's seal key is the
+   home's own ("Secrets");
 4. **its confs and release:** `cargo xtask home render` with
    `proxy_from` (below), and a launcher conf with no port forwarded;
 5. **its DNS** (`home-dns.py`, a token that edits the zone's DNS alone):
@@ -590,7 +620,9 @@ Each item is with the design PR that closes it
 
 Outside the parent:
 
-- the operator's machine saw every secret it sealed;
+- the operator's machine saw the secrets it sealed, which are only those
+  given from outside (the model key and the two IAM users' keys); every
+  secret of the home's own is made in the home ("Secrets");
 - OpenRouter sees the agents' prompts (the model route);
 - an email in an invite is the invite's word, not verified;
 - whoever can change the zone's DNS (its DNS host's account, or a token

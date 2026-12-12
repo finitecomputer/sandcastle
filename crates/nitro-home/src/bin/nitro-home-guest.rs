@@ -2,17 +2,20 @@
 //!
 //!   nitro-home-guest wrapped                     # the bundle's wrapped key, base64
 //!   nitro-home-guest open --key-file K --out D   # its files under D (new, 0700)
+//!   nitro-home-guest made --key-file K --out D   # the home's own secrets added to D (made.rs)
 //!   nitro-home-guest ask --listen A --platform H --suffix S --cell C   # Caddy's on-demand check (ask.rs)
 //!
 //! The bundle is the workload's `HOME_SEALED` (the parent hands it over as
 //! it came, sealed). The key file is what `nitro-key wake --wrapped …`
 //! wrote (64 hex digits, on a tmpfs); it is removed once read, whatever
-//! follows. Nothing here prints a value: `open` says how many files.
+//! follows. `made`'s key file is the home's own key, as `nitro-key new`
+//! or `wake` wrote it, removed the same way. Nothing here prints a value:
+//! `open` and `made` say how many files.
 
 use std::path::Path;
 
 use base64::Engine as _;
-use sandcastle_nitro_home::{ask, files, sealed};
+use sandcastle_nitro_home::{ask, files, made, sealed};
 
 /// The front door's checks answered at once, at most.
 const ASKS_MAX: usize = 32;
@@ -27,6 +30,14 @@ fn bundle() -> Result<String, String> {
     std::env::var(ENV).map_err(|_| format!("no {ENV}: the home's start carries its sealed bundle"))
 }
 
+/// The key in `key_file` (64 hex digits), the file removed once read,
+/// read or not.
+fn take_key(key_file: &str) -> Result<Vec<u8>, String> {
+    let hex_key = std::fs::read_to_string(key_file).map_err(|e| format!("{key_file}: {e}"));
+    let _ = std::fs::remove_file(key_file);
+    hex::decode(hex_key?.trim()).map_err(|_| format!("{key_file}: not hex"))
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("wrapped") => {
@@ -37,13 +48,19 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("open") => {
             let key_file = flag(args, "--key-file").ok_or("--key-file")?;
             let out = flag(args, "--out").ok_or("--out")?;
-            let hex_key = std::fs::read_to_string(key_file).map_err(|e| format!("{key_file}: {e}"));
-            // the key goes from the disk as soon as it is read, read or not
-            let _ = std::fs::remove_file(key_file);
-            let key = hex::decode(hex_key?.trim()).map_err(|_| format!("{key_file}: not hex"))?;
+            let key = take_key(key_file)?;
             let f = sealed::open(&bundle()?, &key).map_err(|e| e.to_string())?;
             files::write_dir(Path::new(out), &f).map_err(|e| e.to_string())?;
             println!("{}", serde_json::json!({"opened": f.len()}));
+            Ok(())
+        }
+        Some("made") => {
+            let key_file = flag(args, "--key-file").ok_or("--key-file")?;
+            let out = flag(args, "--out").ok_or("--out")?;
+            let key = take_key(key_file)?;
+            let f = made::made(&key, &ring::rand::SystemRandom::new()).map_err(|e| e.to_string())?;
+            files::write_into(Path::new(out), &f).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::json!({"made": f.len()}));
             Ok(())
         }
         Some("ask") => {
@@ -71,7 +88,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: nitro-home-guest wrapped | open --key-file <file> --out <dir> | ask --listen <addr> --platform <host> --suffix <suffix> --cell <addr>".into()),
+        _ => Err("usage: nitro-home-guest wrapped | open --key-file <file> --out <dir> | made --key-file <file> --out <dir> | ask --listen <addr> --platform <host> --suffix <suffix> --cell <addr>".into()),
     }
 }
 
