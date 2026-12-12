@@ -99,6 +99,15 @@ ok "a line half-written when read is counted once, whole, the next time"
 got=$(counted "$work/none.log" "$work/at0")
 [ "$got" = "{}" ] && [ "$(cat "$work/at0")" = 0 ] || fail "no log, no counts: $got"
 ok "a log not there yet: {}"
+# log_mark, as entry.sh starts counting: where the whole lines end, so a
+# line half-written then counts, whole, in the first minute's
+printf '2026-12-11T10:00:09.000000Z  WARN celld::fleet: before the mark event="cell_failed"\n2026-12-11T10:00:10.000000Z  WARN celld::fleet: written as the mark is' > "$work/marked.log"
+bash -c '. "$1"; log_mark "$2" "$3"' _ "$CONSOLE_SH" "$work/marked.log" "$work/mark"
+[ "$(cat "$work/mark")" = "$(head -n 1 "$work/marked.log" | wc -c)" ] || fail "the mark is where the whole lines end: $(cat "$work/mark")"
+printf ' event="lease_renewal_slow"\n' >> "$work/marked.log"
+got=$(counted "$work/marked.log" "$work/mark")
+[ "$got" = '{"lease_renewal_slow":1}' ] || fail "the line half-written at the mark counts, whole, once, and the line before it not at all: $got"
+ok "log_mark: counting starts where the whole lines end; a line half-written then counts, whole, once"
 
 # 5. console_leave: this script's lines to a tmpfs's file from here on,
 # the disk's file kept, and nothing of the script's left open on it.

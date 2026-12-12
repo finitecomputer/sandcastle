@@ -74,10 +74,14 @@ for p in macrofiche fragment-identity-door esbuild; do stub "$p" 'exec sleep inf
 # the bridge, once the stats line counts from here: an image no pin names
 # (refused before it booted), a start destroyed as it waited, a computer
 # that didn't attest, and two lines that refuse no start; then it loops,
-# as a service that runs on (its sleep a child the stop must not leave)
+# as a service that runs on (its sleep, and a helper's, children the stop
+# must not leave holding the disk)
 cat > "$ctx/stub/sandcastle-bridge" <<'EOF'
 #!/bin/bash
 canary=$(cat /opt/fragment-home/canary)
+# a helper of its own, with a child of its own: once the bridge is gone,
+# that child is a grandchild of the home's, still holding the bridge's log
+( sleep 1000; : ) &
 until [ -e /run/fragment-home/bridge-at ]; do sleep 0.2; done
 sleep 1
 echo "sandcastle-bridge: c1: its image's PCR0 ab12 is no pin: waiting up to 30 s for it"

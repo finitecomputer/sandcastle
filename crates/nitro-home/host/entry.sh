@@ -140,11 +140,19 @@ stop_all() {
     for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
     [ -z "${bao_pid:-}" ] || kill -TERM "$bao_pid" 2>/dev/null || true
     for p in ${stats_pid:-} "${pids[@]}" ${bao_pid:-}; do wait "$p" 2>/dev/null || true; done
-    # what is left (a loop's sleep, a service's own child): this script is
-    # its PID namespace's first process, so each comes to it once its
-    # parent is gone
-    pkill -TERM -P $$ 2>/dev/null || true
-    for _ in $(seq 50); do pgrep -P $$ > /dev/null || break; sleep 0.1; done
+    # what is left (a loop's sleep or download, a service's own child, and
+    # theirs): sandcastle's guest starts this script as its PID namespace's
+    # first process, and from there `kill -1` reaches every other process
+    # in the namespace and nothing outside it; elsewhere (a test's shell),
+    # its children alone
+    if [ $$ = 1 ]; then
+        kill -TERM -1 2>/dev/null || true
+        for _ in $(seq 50); do kill -0 -1 2>/dev/null || break; sleep 0.1; done
+        kill -KILL -1 2>/dev/null || true
+        for _ in $(seq 20); do kill -0 -1 2>/dev/null || break; sleep 0.1; done
+    else
+        for _ in $(seq 50); do pkill -TERM -P $$ 2>/dev/null || break; sleep 0.1; done
+    fi
     console_leave /run/fragment-home/stop.log
     sync
     umount $STATE && dmsetup remove home
@@ -372,8 +380,8 @@ stats_line() {
         --argjson disk_used "$disk_used" --argjson disk_free "$disk_free" --argjson celld_rss "$rss" --argjson events "${events:-{\}}" --argjson refused "${refused:-0}" \
         '{cells: $cells, deployment: {version: $version, generation: $generation}, isolates: $isolates, mem_mib: {total: $mem_total, available: $mem_avail}, load1: $load, data_mib: {used: $disk_used, free: $disk_free}, celld_rss_mib: $celld_rss, events: $events, computer_starts_refused: $refused}' 2>/dev/null
 }
-stat -c %s $LOG/celld.log > /run/fragment-home/stats-at 2>/dev/null || echo 0 > /run/fragment-home/stats-at
-stat -c %s $LOG/bridge.log > /run/fragment-home/bridge-at 2>/dev/null || echo 0 > /run/fragment-home/bridge-at
+log_mark $LOG/celld.log /run/fragment-home/stats-at
+log_mark $LOG/bridge.log /run/fragment-home/bridge-at
 # and, for a wildcard home, its certificate: while the one in use is due
 # for renewal (or no longer serves), the issuer's next answer is looked for
 ( said=false; if [ "$certificate" != acme ] || [ -s "$account" ]; then said=true; fi

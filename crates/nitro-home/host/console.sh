@@ -58,6 +58,16 @@ log_since() {
         }'
 }
 
+# log_mark <log> <offset file>: the offset set where the log's whole
+# lines end now, so a line still being written counts, whole, in the
+# first log_since (it reads at most the log's last MiB).
+log_mark() {
+    local size
+    size=$(stat -c %s "$1" 2>/dev/null || echo 0)
+    echo $(( size > 1048576 ? size - 1048576 : 0 )) > "$2"
+    log_since "$1" "$2" > /dev/null
+}
+
 # console_events <celld's event names>: the WARN and ERROR lines of
 # celld's log on stdin, counted, as a JSON object.
 #
