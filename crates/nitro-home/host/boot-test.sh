@@ -20,7 +20,10 @@
 # in none of them, the stats line counts celld's lines (its own event
 # names, the cell's by level) and the bridge's refused starts, the stop
 # closes the data disk with nothing holding it, and the canary is on the
-# home's disk, so the lines were logged and kept inside.
+# home's disk, so the lines were logged and kept inside. Then the data
+# disk: a new one gets its filesystem before its header, and a second
+# boot on it, opening to no filesystem, is refused with nothing made over
+# it.
 #
 # ENTRY_SH and CONSOLE_SH name other copies (a fail-first run). The run
 # takes about 80 s: the stats line comes a minute after serving.
@@ -35,7 +38,7 @@ name=nitro-home-boot-test-$$
 # a container of the same image
 on_disk() { docker run --rm -v "$work/disk:/var/lib/fragment-home" "$name" "$@"; }
 cleanup() {
-    docker rm -f "$name" > /dev/null 2>&1 || true
+    docker rm -f "$name" "$name-again" > /dev/null 2>&1 || true
     on_disk rm -rf /var/lib/fragment-home/log /var/lib/fragment-home/celld /var/lib/fragment-home/caddy > /dev/null 2>&1 || true
     on_disk find /var/lib/fragment-home -mindepth 1 -delete > /dev/null 2>&1 || true
     docker rmi -f "$name" > /dev/null 2>&1 || true
@@ -128,7 +131,11 @@ case "$1" in
      done ;;
 esac'
 # the disk's and mount's own tools: a first boot's disk, opened as is
-for p in dmsetup mkfs.ext4 mount; do stub "$p" 'exit 0'; done
+for p in dmsetup mount; do stub "$p" 'exit 0'; done
+# mkfs: each call kept on the home's disk (a directory of the test's), and
+# whether the disk's header was written yet
+stub mkfs.ext4 'h=$(dd if=/dev/vdd bs=4096 count=1 status=none | tr -d "\000")
+if [ -n "$h" ]; then echo header; else echo blank; fi >> /var/lib/fragment-home/mkfs.calls'
 stub mountpoint 'exit 1'
 stub blockdev 'echo 2097152'
 stub dumpe2fs 'exit 1'
@@ -173,7 +180,7 @@ COPY stub/ /usr/local/bin/
 COPY opt/ /opt/fragment-home/
 COPY release/ /opt/fragment-home/release/
 RUN mv /usr/local/bin/curl /usr/local/sbin/curl && chmod 0755 /opt/fragment-home/entry.sh
-CMD ["/bin/bash", "-c", "head -c 8388608 /dev/zero > /dev/vdd && (python3 /usr/local/bin/serve.py > /dev/null 2>&1 &) && exec /opt/fragment-home/entry.sh"]
+CMD ["/bin/bash", "-c", "(python3 /usr/local/bin/serve.py > /dev/null 2>&1 &) && exec /opt/fragment-home/entry.sh"]
 EOF
 docker build -q --load --build-arg "BASE=$BASE" -t "$name" "$ctx" > /dev/null
 settings=(-e HOME_BUCKET=s3://b/homes/t1 -e HOME_REGION=us-east-2 -e HOME_PLATFORM=t1.homes.example -e HOME_SUFFIX=t1.homes.example)
@@ -184,7 +191,10 @@ docker run --rm --user 65534 "${settings[@]}" "$name" /opt/fragment-home/entry.s
 [ "$(cat "$work/unopened")" = "home: failed: its console" ] || { echo "--- what it said:"; cat "$work/unopened"; fail "a console that can't open says one fixed line, nothing else"; }
 ok "a console that can't open: 'home: failed: its console', nothing else"
 
-docker run -d --name "$name" "${settings[@]}" -e HOME_ENGINE=bridge \
+# the disk's first block and its blocks: a file of the test's, blank, so a
+# second boot opens the same disk
+head -c 8388608 /dev/zero > "$work/vdd"
+docker run -d --name "$name" "${settings[@]}" -e HOME_ENGINE=bridge -v "$work/vdd:/dev/vdd" \
     -v "$work/disk:/var/lib/fragment-home" "$name" > /dev/null
 # serving, then a stats line (a minute after), then a graceful stop
 for _ in $(seq 120); do docker logs "$name" 2>&1 | grep -q 'home: serving in' && break; sleep 1; done
@@ -203,6 +213,10 @@ grep -q '^home: stopped$' "$work/console" || fail "the graceful stop said so"
 docker cp "$name:/umount.result" "$work/umount.result" > /dev/null 2>&1 || echo "never asked" > "$work/umount.result"
 [ "$(head -n 1 "$work/umount.result")" = closed ] || fail "the stop closed the data disk, nothing holding it; what held it: $(cat "$work/umount.result")"
 ok "the migration in counts alone; started, served, stopped, its data disk closed with nothing holding it"
+made=$(on_disk cat /var/lib/fragment-home/mkfs.calls) || fail "the mkfs stand-in's record is on the home's disk"
+[ "$made" = blank ] || fail "a new disk's filesystem is made once, while its first block is still blank: $made"
+[ "$(head -c 19 "$work/vdd")" = "nitro-home-disk v1 " ] || fail "the new disk's header is written, once its filesystem is made"
+ok "a new disk: its filesystem made once, then its header"
 stats=$(sed -n 's/^home: stats //p' "$work/console" | head -n 1)
 [ -n "$stats" ] || fail "a stats line came"
 events=$(jq -c '.events' <<< "$stats")
@@ -218,3 +232,17 @@ on_disk grep -q "$CANARY" /var/lib/fragment-home/log/seal-migrate.log || fail "t
 on_disk grep -q "$CANARY" /var/lib/fragment-home/log/bridge.log || fail "the bridge's lines are in its log on the home's disk"
 [ "$(on_disk grep -c "$CANARY" /var/lib/fragment-home/log/home.log)" = 2 ] || fail "a program's own words before the disk opened and after are in home.log on the disk"
 ok "celld's, the migration's, and other programs' words (before the disk opened and after), the canary in them, are on the home's disk"
+
+# a second boot on the same disk, which now opens to no filesystem (as if
+# its header were another disk's, or its blocks changed): refused, its
+# console says so, and no filesystem is made over what it held
+docker run -d --name "$name-again" "${settings[@]}" -v "$work/vdd:/dev/vdd" -v "$work/disk:/var/lib/fragment-home" "$name" > /dev/null
+for _ in $(seq 60); do [ "$(docker inspect -f '{{.State.Running}}' "$name-again")" = false ] && break; sleep 1; done
+[ "$(docker inspect -f '{{.State.Running}}' "$name-again")" = false ] || { docker logs "$name-again" 2>&1 | tail -n 5; fail "a home whose disk opens to no filesystem stops"; }
+docker logs "$name-again" > "$work/console-again" 2>&1
+others=$(grep -v '^home: ' "$work/console-again" || true)
+[ -z "$others" ] || fail "every console line is a 'home: ' line; these aren't: $(head -c 600 <<< "$others")"
+[ "$(tail -n 1 "$work/console-again")" = "home: failed: the data disk opened to no filesystem: refused, nothing on it erased" ] || { cat "$work/console-again"; fail "the refusal is the console's last line"; }
+made=$(on_disk cat /var/lib/fragment-home/mkfs.calls) || fail "the mkfs stand-in's record is on the home's disk"
+[ "$made" = blank ] || fail "no filesystem is made over a disk that held one (its record holds the first boot's alone): $made"
+ok "a disk with a header that opens to no filesystem: refused, nothing made over it"

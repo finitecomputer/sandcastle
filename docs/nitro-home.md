@@ -68,9 +68,16 @@ The workload (`host/entry.sh`) then:
 2. prints an attestation document, whose PCR0 the key policy names;
 3. opens the sealed bundle: its key comes from KMS over TLS the guest ends
    (`nitro-key wake`), and its files go to a tmpfs;
-4. opens the data disk with dm-crypt, under a key from KMS. On the first
-   boot `nitro-key new` makes it and writes its wrapped form to the disk's
-   first block; later boots use `nitro-key wake`;
+4. opens the data disk with dm-crypt, under a key from KMS. A disk whose
+   first block is blank is new: `nitro-key new` makes its key, the home
+   makes its filesystem, and then writes the key's wrapped form to the
+   first block (so a disk whose making stopped before its header was
+   written is still blank, and made anew). Later boots use `nitro-key
+   wake`. A disk with a header that opens to no filesystem (a header
+   copied from another disk, blocks damaged or changed, or a header
+   written only in part) is refused, and nothing on it is erased: the
+   home stays down until its first block is blanked, which gives up what
+   the disk held. A blank first block still reads as a new disk;
 5. seeds OpenBao, then starts macrofiche, the door and the certificate
    check;
 6. deploys the release to the bucket when it changed, then starts celld;

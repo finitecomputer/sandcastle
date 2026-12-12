@@ -83,7 +83,12 @@ unset HOME_SEALED wrapped
 say "secrets opened"
 
 # 4. the data disk: block 0 holds "nitro-home-disk v1 <wrapped key>",
-# the rest is dm-crypt (AES-XTS) under the key KMS releases for it
+# the rest is dm-crypt (AES-XTS) under the key KMS releases for it. A disk
+# is made once: a blank first block is a new disk, made whole (its
+# filesystem, then its header, last), and a disk with a header that opens
+# to no filesystem is refused, never made again over what it held (its
+# header copied from another disk, its blocks damaged or changed): the
+# home stays down, and nothing of it is erased.
 DISK=/dev/vdd
 header=$(dd if=$DISK bs=4096 count=1 status=none | tr -d '\000')
 case "$header" in
@@ -94,7 +99,6 @@ case "$header" in
         /usr/local/bin/nitro-key new --out /run/fragment-home/disk.key > /run/fragment-home/disk.json || die "a new data disk's key"
         w=$(sed -n 's/.*"wrapped":"\([^"]*\)".*/\1/p' /run/fragment-home/disk.json)
         [ -n "$w" ] || die "KMS gave no wrapped key for the new disk"
-        printf 'nitro-home-disk v1 %s' "$w" | dd of=$DISK bs=4096 count=1 conv=sync,notrunc,fsync status=none
         new=1 ;;
     *) die "the data disk's first block is not a home's" ;;
 esac
@@ -102,9 +106,14 @@ sectors=$(( $(blockdev --getsz $DISK) - 8 ))
 dmsetup create --noudevsync home --table "0 $sectors crypt aes-xts-plain64 $(cat /run/fragment-home/disk.key) 0 $DISK 8"
 rm -f /run/fragment-home/disk.key
 dmsetup mknodes home
-if ! dumpe2fs -h /dev/mapper/home > /dev/null 2>&1; then
-    [ "$new" = 1 ] || say "the data disk opened to no filesystem: making one (its key is the disk's own, so this disk held nothing of this home's)"
-    mkfs.ext4 -q -E lazy_itable_init=1,lazy_journal_init=1 -L home /dev/mapper/home
+if [ "$new" = 1 ]; then
+    mkfs.ext4 -q -E lazy_itable_init=1,lazy_journal_init=1 -L home /dev/mapper/home || die "a new data disk's filesystem"
+    # the header last: a disk whose making stopped before it is still
+    # blank, and made anew at the next boot
+    printf 'nitro-home-disk v1 %s' "$w" | dd of=$DISK bs=4096 count=1 conv=sync,notrunc,fsync status=none || die "a new data disk's header"
+elif ! dumpe2fs -h /dev/mapper/home > /dev/null 2>&1; then
+    dmsetup remove home 2>/dev/null || true
+    die "the data disk opened to no filesystem: refused, nothing on it erased"
 fi
 mount -o noatime /dev/mapper/home $STATE
 mkdir -p $STATE/celld $STATE/macrofiche $STATE/door $STATE/caddy $STATE/log
