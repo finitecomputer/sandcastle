@@ -60,7 +60,7 @@ if name:
             if o.get(k) == c.get(k):
                 sys.exit(f"home-stage: {k} {c.get(k)} is {p.split('/')[-3]}'s already")
         if 443 in o.get("inbound_tcp", []) or 443 in c.get("inbound_tcp", []):
-            sys.exit("home-stage: a home here takes 443 forwarded untouched: several homes need the SNI router (home-router.sh), inbound_tcp []")
+            sys.exit("home-stage: a home here takes 443 forwarded untouched: several homes need the front door (home-door.sh), inbound_tcp []")
 print(json.dumps(c, indent=1))
 PY
 chmod 0600 "$dir/home.json"
@@ -72,6 +72,7 @@ BASE_DIGEST_FILE="$digest" "$here/home-image.sh" "$build" "$release" "$dir/image
 install -m 0644 "$build/Image" "$dir/image/Image"
 install -m 0644 "$build/guest.initrd" "$dir/image/guest.initrd"
 install -m 0755 "$build/nitro-home" "$dir/nitro-home"
+install -m 0755 "$build/nitro-home-door" "$dir/nitro-home-door"
 install -m 0600 "$sealed" "$dir/sealed.json"
 install -m 0644 "$build/build.json" "$dir/build.json"
 # the unit runs whichever slot `current` names

@@ -68,9 +68,16 @@ The workload (`host/entry.sh`) then:
 2. prints an attestation document, whose PCR0 the key policy names;
 3. opens the sealed bundle: its key comes from KMS over TLS the guest ends
    (`nitro-key wake`), and its files go to a tmpfs;
-4. opens the data disk with dm-crypt, under a key from KMS. On the first
-   boot `nitro-key new` makes it and writes its wrapped form to the disk's
-   first block; later boots use `nitro-key wake`;
+4. opens the data disk with dm-crypt, under a key from KMS. A disk whose
+   first block is blank is new: `nitro-key new` makes its key, the home
+   makes its filesystem, and then writes the key's wrapped form to the
+   first block (so a disk whose making stopped before its header was
+   written is still blank, and made anew). Later boots use `nitro-key
+   wake`. A disk with a header that opens to no filesystem (a header
+   copied from another disk, blocks damaged or changed, or a header
+   written only in part) is refused, and nothing on it is erased: the
+   home stays down until its first block is blanked, which gives up what
+   the disk held. A blank first block still reads as a new disk;
 5. seeds OpenBao, then starts macrofiche, the door and the certificate
    check;
 6. deploys the release to the bucket when it changed, then starts celld;
@@ -162,21 +169,50 @@ the same PCR0 as the image's own boot.
 
 ## Logs and numbers
 
-The parent sees the home's console. A home with no exec says how it is in
-numbers there, never in anyone's words:
+The parent sees the home's console: sandcastle's guest sends it every line
+of the home's stdout and stderr. So the console carries the home's own
+`home: …` lines alone, its steps and counts, never anyone's words
+(`host/console.sh`). Every other line, each program's own, goes to a file
+inside the home: a tmpfs until the data disk opens, then `log/` on that
+encrypted disk. Each service starts with the console's descriptor closed.
+celld's log, its cells' `console.log` lines among it, never reaches the
+parent; nor do a failed deploy's or migration's words (the console says
+which step failed, and its log is on the disk).
 
 - **at each boot:** its steps and their times, how many accounts its door
-  holds, the bucket's migration (objects, bytes), and its time to serve;
+  holds, the bucket's migration (objects, bytes), and its time to serve
+  (and if the console's own file can't open, one fixed line,
+  `home: failed: its console`);
+- **at its stop:** `stopped` once the data disk is closed, nothing of the
+  home's holding it, or that it was left open;
 - **a line a minute** (`home: stats {…}`): resident cells, the isolates'
   census (cells, heap and external bytes, requests), the deployment's
   version and generation, memory, load, the data disk's use, celld's RSS,
-  and celld's WARN and ERROR lines since the last minute, counted by their
-  event's name.
+  the computer starts the bridge refused (an image this home doesn't pin,
+  or a computer that didn't attest), and celld's WARN and ERROR lines
+  since the last minute, counted (a line still being written counts in
+  the next minute's, whole):
+  - celld's own lines by their event's name, when it is one of celld's own
+    (`celld-events` in the image, which `home-build.sh` takes from celld's
+    source at its pin), and any other as `other`;
+  - a cell's `console.warn` and `console.error` lines as `app.warn` and
+    `app.error`, by their level alone. celld logs those with `WARN ` or
+    `ERROR ` before their words, so a `console.log` whose words begin so
+    counts too.
+
+  A line's text is never what is counted, so a message that carries a
+  path or a person's words names nothing on the console.
+  `host/console-test.sh` checks each of these, and that `entry.sh` says
+  nothing but through `console.sh`. `host/boot-test.sh` boots `entry.sh`
+  whole in a container, every program it starts a stand-in whose lines
+  carry a canary, and reads its console as the parent does: each line is a
+  `home: ` line, none has the canary, the stop closes the data disk with
+  nothing holding it, and the canary is on the home's disk.
 
 `host/home-status.sh` (on a parent, as root) answers JSON for each home
 unit on it (state, restarts, slot, time to serve, door accounts, last
-stats, the last hour's boots, failures, error lines and refused computer
-starts), the computers' engine (its health: VMs and memory), the Nitro
+stats, the last hour's boots and failures, and its stats lines' warnings
+and errors and refused computer starts, summed), the computers' engine (its health: VMs and memory), the Nitro
 pool (CPUs, memory and PCIe slots free) and the host. `host/nitro-status.sh`
 asks every parent listed on the operator's machine and prints a line per
 home and per parent (`--json` for the whole).
@@ -240,20 +276,19 @@ machine); the parent's build is shared, and a step whose pin and outputs
 are unchanged is kept, so a new parent given another's `out/` builds only
 the sandcastle tree.
 
-**The SNI router.** Several homes cannot each have the parent's 443
-forwarded. `home-router.sh` runs HAProxy there in TCP mode: it reads each
-connection's ClientHello for its server name and passes the connection,
-untouched, to the home that holds the name (its `HOME_PLATFORM`
-exactly, or any name under its `HOME_SUFFIX`), first sending the PROXY
-protocol's header (v2) with the client's address. TLS still ends in the
-home, and Let's Encrypt's TLS-ALPN-01 passes through the same way. The
-home's Caddy reads that header from the parent's address alone
-(`proxy_from`), so the client's address reaches celld as before. A name no
-home holds, or no name, is closed. The router's config is written from the
-homes' running confs at each switch, and HAProxy reloads only when it
-changed (open connections stay on the old process, for up to an hour).
-It logs abnormal connections alone. A parent whose one home takes 443
-forwarded can run no router.
+**The front door.** Several homes cannot each have the parent's 443
+forwarded. `nitro-home-door` (`home-door.sh` installs it; it replaced the
+HAProxy router of 2026-11-22) reads each connection's ClientHello for its
+server name, without taking it, and passes the connection untouched to the
+home that holds the name (its `HOME_PLATFORM` exactly, or any name under
+its `HOME_SUFFIX`), first sending the PROXY protocol's header (v2) with the
+client's address. TLS still ends in the home, and Let's Encrypt's
+TLS-ALPN-01 passes through the same way. The home's Caddy reads that
+header from the parent's address alone (`proxy_from`), so the client's
+address reaches celld as before. A name no home holds, or no name, is
+closed. The door reads the homes' running confs every 30 s and at each
+switch (a reload). It also wakes and sleeps them: "A home asleep", below. A
+parent whose one home takes 443 forwarded runs no door.
 
 **Slots.** The Nitro driver's sandbox slot budget is set in sysfs and a
 reboot puts it back to 4, so `parent-ready.sh` installs `nitro-slots.service`,
@@ -272,6 +307,60 @@ instance role; test homes of 1 overcommitted vCPU and 1.5 GiB each,
 | from the operator's machine | each home answered 200 through its own certificate |
 | one home restarted | it was down 8.0 s; the other nine answered every probe (two a second, none failed, no gap over the probe's) |
 | the parent rebooted | its homes and the router came back by themselves |
+
+## A home asleep
+
+A home that nothing needs is stopped, and started again when something
+does (the private-agents design, milestone 1: "sleep = reboot at worst").
+The parent's front door decides, from what it sees itself:
+
+- **It wakes a home** at a connection to one of its names that the home
+  does not take within 0.3 s: `systemctl start nitro-home@<name>`, the
+  connection held until the home's 443 answers (at most 120 s). The home's
+  Caddy starts last, so a home that answers is serving. It wakes a home
+  too at its next wake entry's minute (below).
+- **It puts a home to sleep** (`systemctl stop`: the launcher's graceful
+  stop, celld's preserve handoff) when all of these hold: no connection
+  open, quiet for its idle time (`--idle-s`, 15 min by default: from the
+  later of its last connection and its unit's start, so a start the door
+  did not make, a deploy's switch, an operator's, the parent's boot, gets
+  the whole idle), none of its computers running by the engine's listing
+  (a computer is the home's when its start's `egressTo` is one of the
+  home's `to_guest` sockets: a home asleep would cut its egress), and no
+  wake entry due within the idle time. Anything it cannot tell (the engine
+  or the bucket not answering, a unit whose start does not read) keeps the
+  home awake.
+- **Its next wake** is its first wake entry's minute after now. celld
+  keeps those entries in the home's sealed bucket under
+  `sealed/wake/entries/<minute>/`, their names plain (celld's
+  `docs/services/sealed-bucket.md`: names, sizes and write times stay
+  visible), so the parent lists them itself with its own role, for a home
+  asleep or crashed alike. An entry more than 2 min past is taken as
+  delivered (celld's 1970 inventory seed among them) and neither keeps a
+  home awake nor wakes it; a home put to sleep is not woken again within a
+  minute.
+- **What it says:** a JSON line for each wake (`why`: connection or alarm;
+  `answer_ms`, from the unit's start to the home's 443 answering; then the
+  first byte of the connection that woke it), each sleep (`stop_ms`, the
+  next wake), and anything that failed. No visit is logged. The home's own
+  steps are its unit's lines (`home +<ms>: …`: the clock, the attestation,
+  the secrets, the disk, the door, OpenBao, the bucket, celld, Caddy).
+
+The homes' units are not enabled at boot: the door starts each when
+needed, so a parent's reboot leaves every home asleep until then. The
+parent's role needs `s3:ListBucket` on each home's bucket, under its
+prefix's `sealed/wake/entries/`.
+
+Measured on 2026-12-09 on the test parent (m8g.2xlarge), a home of
+1 vCPU and 4 GiB with no engine, woken by a request once the door had put
+it to sleep, 5 wakes: the home answered in 5.4 s (5.0–5.5), the request's
+first byte came at 6.0 s at the door. Its steps (medians): the sandbox up
+0.76 s, the secrets 0.22 s and the disk 0.18 s (a KMS call each),
+OpenBao 1.0 s, celld 2.7 s, Caddy 0.3 s. Before a wake skipped the
+bucket's seal check once the disk had seen it (10 wakes), the home
+answered in 6.1 s (5.6–11.4): that check cost 1.1 s, once 5.8 s. A stop
+takes about 1 s. The first wake after the parent's reboot took 8.6 s, its
+page cache cold.
 
 ## A home's size and speed (S9)
 

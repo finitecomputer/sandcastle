@@ -140,14 +140,19 @@ echo "$MKE2FS_SHA256  $MKE2FS" | sha256sum -c --quiet - || { echo "home-build: $
 "$sandcastle/target/release/sandcastle-nitro-spike" initrd --init "$OUT/guest/sandcastle-guest" --mke2fs "$MKE2FS" --out "$OUT/guest.initrd" > /dev/null
 for b in nitro-key nitro-home-guest nitro-issuer; do cp "$sandcastle/target/release/$b" "$OUT/bin/"; done
 cp "$sandcastle/target/release/nitro-home" "$OUT/nitro-home"
+cp "$sandcastle/target/release/nitro-home-door" "$OUT/nitro-home-door"
 
 say "celld $CELLD_SHA"
-if kept celld "$CELLD_SHA" "$OUT/bin/celld"; then say "celld: kept"; else
+if kept celld "$CELLD_SHA" "$OUT/bin/celld" "$OUT/celld-events"; then say "celld: kept"; else
     clone "$CELLD_REPO" "$CELLD_SHA" "$SRC/celld"
     # its V8 is pinned per target: aarch64's by the fork's own config file
     # (its docs/v8.md)
     ( cd "$SRC/celld" && cargo --config .cargo/aarch64-unknown-linux-gnu.toml build -q --release --locked -p celld )
     cp "$SRC/celld/target/release/celld" "$OUT/bin/celld"
+    # celld's own event names, from its source at the pin: the only names
+    # the home's stats line counts by (console.sh's console_events)
+    grep -rhoE 'event = "[a-z0-9_.-]+"' "$SRC/celld/crates" | sed -E 's/^event = "(.*)"$/\1/' | sort -u > "$OUT/celld-events"
+    [ -s "$OUT/celld-events" ] || { say "celld's source names no event"; exit 1; }
 fi
 
 say "macrofiche $MACROFICHE_SHA and its git"
@@ -199,7 +204,7 @@ def sha(p):
 files = {}
 for name in sorted(os.listdir(os.path.join(out, "bin"))):
     files["bin/" + name] = sha(os.path.join(out, "bin", name))
-for name in ("Image", "guest.initrd", "nitro-home", "guest/sandcastle-guest"):
+for name in ("Image", "guest.initrd", "nitro-home", "nitro-home-door", "guest/sandcastle-guest", "celld-events"):
     files[name] = sha(os.path.join(out, name))
 print(json.dumps({"pins": {"celld": celld, "macrofiche": macrofiche, "fragment": fragment, "sandcastle": sandcastle, "openbao": bao, "caddy": ts, "esbuild": esb, "guest": guest, "bridge": bridge, "mke2fs_sha256": mke2fs, "git": "2.55.0 (macrofiche's xtask engine)"}, "kernel": json.load(open(os.path.join(out, "kernel.json"))), "sha256": files}, indent=1))
 PY
