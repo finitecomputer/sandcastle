@@ -8,7 +8,8 @@
 //!   `--intercepts` names celld's intercept socket, which the parent's
 //!   intercepts reach. With `--sessions`, on a node whose computers require
 //!   attested sessions, exec and ports go over each computer's session,
-//!   claimed at its start against the PCR0s in `--pins`. `--up <engine.sock>`
+//!   claimed at its start against the PCR0s in `--pins`, and intercepts
+//!   over each one's egress session, so `--intercepts` is refused with it. `--up <engine.sock>`
 //!   is a home on the parent itself: the engine's socket on this host in
 //!   place of the host's over vsock. Each `--remote <name>=<end>` is an
 //!   engine on another parent this home also drives, over the network

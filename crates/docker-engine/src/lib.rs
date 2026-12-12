@@ -525,6 +525,7 @@ async fn start_container(shared: &Arc<Shared>, name: &str, start: StartRequest) 
         memory_bytes: None,
         memory_in_use_bytes: None,
         cpu_usage_usec: None,
+        egress_to: None,
     };
     let (exit, _) = watch::channel(None);
     let container = Container {

@@ -307,6 +307,12 @@ pub struct Info {
     /// tells whether a VM is at work from two readings' difference.
     #[serde(default)]
     pub cpu_usage_usec: Option<u64>,
+    /// Where the computer's egress sessions go, as its start named it
+    /// (`egressTo`): a parent with several homes tells each home's
+    /// computers by it (nitro-home's door keeps a home awake while one of
+    /// its computers is). None for a start that named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_to: Option<String>,
 }
 
 /// How a container's run ended: `monitor()`'s answer.
@@ -652,5 +658,21 @@ mod tests {
             assert!(matches!(start(serde_json::json!({ "egressTo": bad })).validate(), Err(ApiError::Invalid(m)) if m.contains("egressTo")), "{bad}");
         }
         assert!(serde_json::to_value(start(serde_json::json!({}))).unwrap().get("egressTo").is_none());
+    }
+
+    /// Goal: a listing names each computer's egress end when its start
+    /// named one, writes nothing when it did not, and an answer from an
+    /// engine before this field still reads.
+    #[test]
+    fn a_listing_names_its_egress_end() {
+        let info = serde_json::json!({ "name": "c1", "image": "img", "labels": {}, "running": true, "state": "running",
+            "resources": { "vcpus": 1, "cpuMilli": 62, "memoryMib": 256, "diskMb": 2000 }, "agentSocket": "/run/c1/agent.sock", "startedAtMs": 1 });
+        let old: Info = serde_json::from_value(info.clone()).unwrap();
+        assert_eq!(old.egress_to, None);
+        assert!(serde_json::to_value(&old).unwrap().get("egressTo").is_none());
+        let named = Info { egress_to: Some("unix:/run/nitro-home/t1/egress.sock".into()), ..old };
+        let v = serde_json::to_value(&named).unwrap();
+        assert_eq!(v["egressTo"], "unix:/run/nitro-home/t1/egress.sock");
+        assert_eq!(serde_json::from_value::<Info>(v).unwrap(), named);
     }
 }
