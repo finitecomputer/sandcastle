@@ -36,12 +36,15 @@
 # durable in the bucket, its computers kept running for the next start),
 # then the rest, the disk closed last.
 set -euo pipefail
-# The console first: before it, nothing is said. Its file is on a tmpfs
-# until the data disk opens (step 4), then on the disk.
-mkdir -p /run/fragment-home
-mountpoint -q /run/fragment-home || mount -t tmpfs -o mode=0700,size=64m tmpfs /run/fragment-home
-. /opt/fragment-home/console.sh
-console_open /run/fragment-home/boot.log
+# The console first: before it, nothing is said, and no program's words
+# reach the parent (stderr goes nowhere until the console's file has it;
+# if that fails, the console says so in a fixed line). Its file is on a
+# tmpfs until the data disk opens (step 4), then on the disk.
+exec 2> /dev/null
+{ mkdir -p /run/fragment-home &&
+    { mountpoint -q /run/fragment-home || mount -t tmpfs -o mode=0700,size=64m tmpfs /run/fragment-home; } &&
+    . /opt/fragment-home/console.sh &&
+    console_open /run/fragment-home/boot.log; } || { echo "home: failed: its console"; exit 1; }
 # ms since t0, set once the clock is (before it, the clock reads 1970)
 ms_since() { echo $(( (10#$(date +%s%N) - 10#$1) / 1000000 )); }
 die() { say "failed: $*"; exit 1; }
@@ -114,6 +117,9 @@ say "disk mounted (new=$new)"
 say "door: $(grep -o '"created_at_s"' $STATE/door/accounts.json 2>/dev/null | wc -l) accounts"
 
 pids=()
+# Stops every service, then closes the data disk: succeeds once the disk is
+# closed. Nothing may hold a file on it by then, this script's own log
+# included.
 stop_all() {
     # celld first: its handoff makes the last write durable in the bucket.
     # Its computers outlive it however it stops (CELLD_KEEP_CONTAINERS
@@ -127,15 +133,23 @@ stop_all() {
         fi
         wait "$celld_pid" 2>/dev/null || true
     fi
-    [ -n "${stats_pid:-}" ] && kill "$stats_pid" 2>/dev/null || true
+    if [ -n "${stats_pid:-}" ]; then
+        pkill -TERM -P "$stats_pid" 2>/dev/null || true
+        kill -TERM "$stats_pid" 2>/dev/null || true
+    fi
     for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
-    for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
-    [ -n "${bao_pid:-}" ] && kill -TERM "$bao_pid" 2>/dev/null || true
+    [ -z "${bao_pid:-}" ] || kill -TERM "$bao_pid" 2>/dev/null || true
+    for p in ${stats_pid:-} "${pids[@]}" ${bao_pid:-}; do wait "$p" 2>/dev/null || true; done
+    # what is left (a loop's sleep, a service's own child): this script is
+    # its PID namespace's first process, so each comes to it once its
+    # parent is gone
+    pkill -TERM -P $$ 2>/dev/null || true
+    for _ in $(seq 50); do pgrep -P $$ > /dev/null || break; sleep 0.1; done
+    console_leave /run/fragment-home/stop.log
     sync
-    umount $STATE 2>/dev/null || true
-    dmsetup remove home 2>/dev/null || true
+    umount $STATE && dmsetup remove home
 }
-trap 'say stopping; stop_all; say stopped; exit 0' TERM INT
+trap 'say stopping; if stop_all; then say stopped; else say "stopped, its data disk left open (held)"; fi; exit 0' TERM INT
 
 # 5. OpenBao, in memory: the node's secrets backend (celld reads the
 # Secrets Store's bindings from it), seeded from the bundle at each boot
@@ -345,17 +359,14 @@ stats_line() {
     load=$(cut -d' ' -f1 /proc/loadavg)
     read -r disk_used disk_free < <(df -m --output=used,avail $STATE | tail -n 1)
     rss=$(awk '/^VmRSS:/ {print int($2/1024)}' /proc/$celld_pid/status 2>/dev/null || echo 0)
-    # each WARN and ERROR line since the last minute, counted, since the
-    # last line's offset, kept in a file: this runs in $(…), whose
+    # each WARN and ERROR line since the last minute, counted, from the
+    # offset the last line reached, kept in a file: this runs in $(…), whose
     # variables do not outlive it
-    local stats_at; stats_at=$(cat /run/fragment-home/stats-at 2>/dev/null || echo 0)
-    events=$(console_events $LOG/celld.log "$stats_at" /opt/fragment-home/celld-events)
-    stat -c %s $LOG/celld.log > /run/fragment-home/stats-at 2>/dev/null || true
-    # the computers the bridge refused at their start (an image this home
-    # doesn't pin), how many alone
-    local bridge_at; bridge_at=$(cat /run/fragment-home/bridge-at 2>/dev/null || echo 0)
-    refused=$(tail -c +$((bridge_at + 1)) $LOG/bridge.log 2>/dev/null | grep -c 'refused, destroyed' || true)
-    stat -c %s $LOG/bridge.log > /run/fragment-home/bridge-at 2>/dev/null || true
+    events=$(log_since $LOG/celld.log /run/fragment-home/stats-at | console_events /opt/fragment-home/celld-events)
+    # the computers whose start the bridge refused, how many alone: an
+    # image this home doesn't pin (`refused:`, no computer booted) or one
+    # that didn't attest (`refused, destroyed:`)
+    refused=$(log_since $LOG/bridge.log /run/fragment-home/bridge-at | grep -cE '^sandcastle-bridge: [^ ]+: refused(, destroyed)?: ' || true)
     jq -cn --argjson cells "${cells:-0}" --arg version "$version" --arg generation "$gen" --argjson isolates "${isolates:-null}" \
         --argjson mem_total "$mem_total" --argjson mem_avail "$mem_avail" --argjson load "$load" \
         --argjson disk_used "$disk_used" --argjson disk_free "$disk_free" --argjson celld_rss "$rss" --argjson events "${events:-{\}}" --argjson refused "${refused:-0}" \
@@ -378,5 +389,5 @@ set +e
 wait -n "$celld_pid" "${pids[@]}"
 code=$?
 say "a service exited ($code): stopping"
-stop_all
+stop_all || say "its data disk left open (held)"
 exit 1

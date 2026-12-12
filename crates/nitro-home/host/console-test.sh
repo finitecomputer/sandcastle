@@ -61,7 +61,8 @@ bash -c '
 [ "$(cat "$work/console")" = "home: served" ] || fail "a service with fd 3 closed writes nothing to the console: $(cat "$work/console")"
 ok "a service started with fd 3 closed can't write to the console"
 
-# 4. console_events: celld's WARN and ERROR lines counted by celld's own
+# 4. log_since and console_events: the lines celld logged since the last
+# offset, celld's WARN and ERROR lines among them counted by celld's own
 # event names, any other name as `other`; a cell's console.warn and
 # console.error by their level alone; nothing of any line's text.
 printf '%s\n' lease_renewal_slow cell_failed > "$work/names"
@@ -76,23 +77,54 @@ cat > "$work/celld.log" <<EOF
 2026-12-11T10:00:06.000000Z  INFO cell_console: WARN $CANARY
 2026-12-11T10:00:07.000000Z  INFO cell_console: hello $CANARY
 EOF
-from=$(head -n 2 "$work/celld.log" | wc -c)
-got=$(bash -c '. "$1"; console_events "$2" "$3" "$4"' _ "$CONSOLE_SH" "$work/celld.log" "$from" "$work/names")
+head -n 2 "$work/celld.log" | wc -c > "$work/at"
+counted() { bash -c '. "$1"; log_since "$2" "$3" | console_events "$4"' _ "$CONSOLE_SH" "$1" "$2" "$work/names"; }
+sorted() { printf '%s' "$1" | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin), sort_keys=True, separators=(",", ":")))'; }
+got=$(counted "$work/celld.log" "$work/at")
 want='{"app.error":1,"app.warn":1,"cell_failed":1,"lease_renewal_slow":1,"other":2}'
-sorted=$(printf '%s' "$got" | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin), sort_keys=True, separators=(",", ":")))')
-[ "$sorted" = "$want" ] || fail "the counts from the offset: $got, not $want"
+[ "$(sorted "$got")" = "$want" ] || fail "the counts from the offset: $got, not $want"
 case "$got" in *"${CANARY,,}"*|*"$CANARY"*) fail "the counts carry no line's text: $got" ;; esac
-ok "console_events: celld's own event names, other, and a cell's levels counted; no line's text (from the offset on)"
-empty=$(bash -c '. "$1"; console_events "$2" 0 "$3"' _ "$CONSOLE_SH" "$work/none.log" "$work/names")
-[ "$empty" = "{}" ] || fail "no log, no counts: $empty"
-ok "console_events of a log not there yet: {}"
+[ "$(cat "$work/at")" = "$(stat -c %s "$work/celld.log")" ] || fail "the offset moved to the log's end: $(cat "$work/at")"
+ok "log_since and console_events: celld's own event names, other, and a cell's levels counted from the offset; no line's text; the offset at the end"
+# a line still being written is neither counted nor passed: the next time
+# reads it whole
+end=$(cat "$work/at")
+printf '2026-12-11T10:00:08.000000Z  WARN celld::fleet: lease slow' >> "$work/celld.log"
+got=$(counted "$work/celld.log" "$work/at")
+[ "$got" = "{}" ] && [ "$(cat "$work/at")" = "$end" ] || fail "a half-written line waits: $got, offset $(cat "$work/at") (was $end)"
+printf ' event="lease_renewal_slow" ms=901\n' >> "$work/celld.log"
+got=$(counted "$work/celld.log" "$work/at")
+[ "$got" = '{"lease_renewal_slow":1}' ] && [ "$(cat "$work/at")" = "$(stat -c %s "$work/celld.log")" ] || fail "the line, once whole, is counted once: $got, offset $(cat "$work/at")"
+ok "a line half-written when read is counted once, whole, the next time"
+got=$(counted "$work/none.log" "$work/at0")
+[ "$got" = "{}" ] && [ "$(cat "$work/at0")" = 0 ] || fail "no log, no counts: $got"
+ok "a log not there yet: {}"
 
-# 5. entry.sh, as written: it says through console.sh alone (no `>&3` of
+# 5. console_leave: this script's lines to a tmpfs's file from here on,
+# the disk's file kept, and nothing of the script's left open on it.
+mkdir -p "$work/l"
+bash -c '
+    set -euo pipefail
+    . "$1"
+    console_open "$2/boot.log"
+    console_move "$2/home.log"
+    echo "on the disk"
+    console_leave "$2/stop.log"
+    echo "after leaving the disk"
+    say stopped
+    ls -l /proc/$$/fd | grep -c "$2/home.log" || true
+' _ "$CONSOLE_SH" "$work/l" > "$work/console" 2>&1
+[ "$(cat "$work/console")" = "home: stopped" ] || fail "after leaving, the console holds say's lines alone: $(cat "$work/console")"
+[ "$(cat "$work/l/home.log")" = "on the disk" ] || fail "the disk's file is kept as it was: $(cat "$work/l/home.log")"
+[ "$(cat "$work/l/stop.log")" = "$(printf 'after leaving the disk\n0')" ] || fail "later lines are in the tmpfs's file, and the script holds the disk's file no more: $(cat "$work/l/stop.log")"
+ok "console_leave: later lines in the tmpfs's file, the disk's kept and no longer held"
+
+# 6. entry.sh, as written: it says through console.sh alone (no `>&3` of
 # its own, no tee to the console), opens the console before its first
 # word, and starts every service with fd 3 closed.
 grep -nE '>&3|\btee\b' "$ENTRY_SH" && fail "$ENTRY_SH writes to the console other than through say"
 first_say=$(grep -nE '^\s*say ' "$ENTRY_SH" | head -n 1 | cut -d: -f1)
-opened=$(grep -nE '^console_open ' "$ENTRY_SH" | head -n 1 | cut -d: -f1)
+opened=$(grep -nE '^\s*console_open ' "$ENTRY_SH" | head -n 1 | cut -d: -f1)
 [ -n "$opened" ] && [ "$opened" -lt "$first_say" ] || fail "$ENTRY_SH opens the console (line ${opened:-none}) before its first say (line $first_say)"
 open_services=$(grep -nE '&$' "$ENTRY_SH" | grep -vE '&&$|\) &$|^[0-9]+:\s*caddy_run( --watch)? &$|3>&-' || true)
 [ -z "$open_services" ] || fail "every service $ENTRY_SH starts has fd 3 closed; these don't: $open_services"

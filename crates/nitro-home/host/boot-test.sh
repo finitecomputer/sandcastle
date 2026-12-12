@@ -7,16 +7,20 @@
 #
 # The stand-ins (in a temporary build context): KMS's and the sealed
 # bundle's tools answer as a first boot's would; the disk is a file at
-# /dev/vdd, dm-crypt and mount are no-ops; OpenBao, macrofiche, the door,
-# the ask service and Caddy wait; celld logs, at its migration, its deploy
+# /dev/vdd, dm-crypt and mount are no-ops, and umount is busy while any
+# process holds a file on the mount; OpenBao, macrofiche, the door, the
+# ask service and Caddy wait; celld logs, at its migration, its deploy
 # and as it serves, lines that carry a canary: a WARN and an ERROR of its
-# own, a cell's console.error and console.warn, and a plain line; a small
-# server answers celld's health and state and OpenBao's health.
+# own, a cell's console.error and console.warn, and a plain line; the
+# bridge logs refused starts, both forms, and lines that refuse none; a
+# small server answers celld's health and state and OpenBao's health.
 #
-# What it proves: every line of the console is a `home: ` line of
-# entry.sh's own, the canary is in none of them, the stats line counts
-# celld's lines (its own event names, the cell's by level), and the canary
-# is on the home's disk, so the lines were logged and kept inside.
+# What it proves: a console that can't open says one fixed line; every
+# line of the console is a `home: ` line of entry.sh's own, the canary is
+# in none of them, the stats line counts celld's lines (its own event
+# names, the cell's by level) and the bridge's refused starts, the stop
+# closes the data disk with nothing holding it, and the canary is on the
+# home's disk, so the lines were logged and kept inside.
 #
 # ENTRY_SH and CONSOLE_SH name other copies (a fail-first run). The run
 # takes about 80 s: the stats line comes a minute after serving.
@@ -66,7 +70,36 @@ stub bao 'case "$1 $2" in
   "token create") echo token ;;
 esac
 exit 0'
-for p in macrofiche fragment-identity-door sandcastle-bridge esbuild; do stub "$p" 'exec sleep infinity'; done
+for p in macrofiche fragment-identity-door esbuild; do stub "$p" 'exec sleep infinity'; done
+# the bridge, once the stats line counts from here: an image no pin names
+# (refused before it booted), a start destroyed as it waited, a computer
+# that didn't attest, and two lines that refuse no start; then it loops,
+# as a service that runs on (its sleep a child the stop must not leave)
+cat > "$ctx/stub/sandcastle-bridge" <<'EOF'
+#!/bin/bash
+canary=$(cat /opt/fragment-home/canary)
+until [ -e /run/fragment-home/bridge-at ]; do sleep 0.2; done
+sleep 1
+echo "sandcastle-bridge: c1: its image's PCR0 ab12 is no pin: waiting up to 30 s for it"
+echo "sandcastle-bridge: c1: refused: PCR0 ab12 is no image this home runs (this node's measure of $canary); no computer was booted"
+echo "sandcastle-bridge: c2: refused: destroyed while its start waited for its image's pin"
+echo "sandcastle-bridge: c3: refused, destroyed: the computer did not attest: $canary"
+echo "sandcastle-bridge: vsock 5003: $canary: connection refused" >&2
+while :; do sleep 30; done
+EOF
+chmod 755 "$ctx/stub/sandcastle-bridge"
+# umount as the kernel's: busy while any process holds a file (or its
+# working directory) on the mount; what it found kept at /umount.result
+cat > "$ctx/stub/umount" <<'EOF'
+#!/bin/bash
+held=$(for f in /proc/[0-9]*/fd/* /proc/[0-9]*/cwd; do
+    l=$(readlink "$f" 2> /dev/null) || continue
+    case "$l" in "$1"|"$1"/*) p=${f#/proc/}; p=${p%%/*}; echo "$p $(tr '\0' ' ' < /proc/$p/cmdline 2> /dev/null | head -c 80) $l" ;; esac
+done | sort -u)
+if [ -n "$held" ]; then printf 'busy\n%s\n' "$held" > /umount.result; exit 32; fi
+echo closed > /umount.result
+EOF
+chmod 755 "$ctx/stub/umount"
 # Caddy registers its ACME account, as at its first order
 stub caddy 'a=$XDG_DATA_HOME/acme/acme-v02.api.letsencrypt.org-directory/users/default
 mkdir -p "$a" && echo "{\"location\":\"https://acme-v02.api.letsencrypt.org/acme/acct/123\"}" > "$a/default.json"
@@ -138,8 +171,16 @@ COPY release/ /opt/fragment-home/release/
 RUN mv /usr/local/bin/curl /usr/local/sbin/curl && chmod 0755 /opt/fragment-home/entry.sh
 CMD ["/bin/bash", "-c", "head -c 8388608 /dev/zero > /dev/vdd && (python3 /usr/local/bin/serve.py > /dev/null 2>&1 &) && exec /opt/fragment-home/entry.sh"]
 EOF
-docker build -q --build-arg "BASE=$BASE" -t "$name" "$ctx" > /dev/null
-docker run -d --name "$name" -e HOME_BUCKET=s3://b/homes/t1 -e HOME_REGION=us-east-2 -e HOME_PLATFORM=t1.homes.example -e HOME_SUFFIX=t1.homes.example \
+docker build -q --load --build-arg "BASE=$BASE" -t "$name" "$ctx" > /dev/null
+settings=(-e HOME_BUCKET=s3://b/homes/t1 -e HOME_REGION=us-east-2 -e HOME_PLATFORM=t1.homes.example -e HOME_SUFFIX=t1.homes.example)
+
+# a console that can't open (here, a user who can't make its tmpfs): one
+# fixed line, and no program's own words
+docker run --rm --user 65534 "${settings[@]}" "$name" /opt/fragment-home/entry.sh > "$work/unopened" 2>&1 && fail "a home whose console can't open runs on"
+[ "$(cat "$work/unopened")" = "home: failed: its console" ] || { echo "--- what it said:"; cat "$work/unopened"; fail "a console that can't open says one fixed line, nothing else"; }
+ok "a console that can't open: 'home: failed: its console', nothing else"
+
+docker run -d --name "$name" "${settings[@]}" -e HOME_ENGINE=bridge \
     -v "$work/disk:/var/lib/fragment-home" "$name" > /dev/null
 # serving, then a stats line (a minute after), then a graceful stop
 for _ in $(seq 120); do docker logs "$name" 2>&1 | grep -q 'home: serving in' && break; sleep 1; done
@@ -155,15 +196,21 @@ others=$(grep -v '^home: ' "$work/console" || true)
 ok "a whole boot's console, $(wc -l < "$work/console") lines: each a 'home: ' line, none with the canary"
 grep -q '^home: the bucket sealed in [0-9]* ms (3 objects, 4096 bytes)$' "$work/console" || fail "the migration said in counts alone"
 grep -q '^home: stopped$' "$work/console" || fail "the graceful stop said so"
-ok "the migration in counts alone; started, served, stopped"
+docker cp "$name:/umount.result" "$work/umount.result" > /dev/null 2>&1 || echo "never asked" > "$work/umount.result"
+[ "$(head -n 1 "$work/umount.result")" = closed ] || fail "the stop closed the data disk, nothing holding it; what held it: $(cat "$work/umount.result")"
+ok "the migration in counts alone; started, served, stopped, its data disk closed with nothing holding it"
 stats=$(sed -n 's/^home: stats //p' "$work/console" | head -n 1)
 [ -n "$stats" ] || fail "a stats line came"
 events=$(jq -c '.events' <<< "$stats")
 jq -e '.events.lease_renewal_slow >= 1 and .events.other >= 1 and .events["app.error"] >= 1 and .events["app.warn"] >= 1 and (.events | keys - ["lease_renewal_slow", "other", "app.error", "app.warn"] | length == 0)' <<< "$stats" > /dev/null \
     || fail "the stats line counts celld's own names, other, and a cell's levels alone: $events"
 ok "the stats line counts celld's lines by its own event names and a cell's by level: $events"
+refused=$(jq -c '.computer_starts_refused' <<< "$stats")
+[ "$refused" = 3 ] || fail "the stats line counts each start the bridge refused, both its forms, and no other line: $refused, not 3"
+ok "the stats line counts the bridge's refused starts, both forms: $refused"
 # the lines were logged, and stayed inside: on the home's disk
 on_disk grep -q "$CANARY" /var/lib/fragment-home/log/celld.log || fail "celld's lines are in its log on the home's disk"
 on_disk grep -q "$CANARY" /var/lib/fragment-home/log/seal-migrate.log || fail "the migration's lines are in its log on the home's disk"
+on_disk grep -q "$CANARY" /var/lib/fragment-home/log/bridge.log || fail "the bridge's lines are in its log on the home's disk"
 [ "$(on_disk grep -c "$CANARY" /var/lib/fragment-home/log/home.log)" = 2 ] || fail "a program's own words before the disk opened and after are in home.log on the disk"
 ok "celld's, the migration's, and other programs' words (before the disk opened and after), the canary in them, are on the home's disk"

@@ -9,8 +9,10 @@
 # console, and each service entry.sh starts closes it (`3>&-`).
 
 # console_open <file>: the console kept as fd 3; stdout and stderr, and so
-# every program's, to <file> from here on.
+# every program's, to <file> from here on. Fails, opening nothing, if
+# <file> can't be written.
 console_open() {
+    : >> "$1" || return 1
     exec 3>&1
     exec >> "$1" 2>&1
     CONSOLE_LOG=$1
@@ -25,25 +27,52 @@ console_move() {
     CONSOLE_LOG=$1
 }
 
+# console_leave <file>: stdout and stderr to <file> (a tmpfs's) from here
+# on, the file before it kept as it is: so this script holds nothing open
+# on the data disk as it closes it.
+console_leave() {
+    exec >> "$1" 2>&1
+    CONSOLE_LOG=$1
+}
+
 # say <words>: one boot step or count on the console. Only ever this
 # script's own words: a name, path or message of anyone's never goes here.
 say() { echo "home: $*" >&3; }
 
-# console_events <celld log> <from byte> <celld's event names>: the WARN and
-# ERROR lines celld logged from <from> on, counted, as a JSON object.
+# log_since <log> <offset file>: the whole lines <log> gained since the
+# byte <offset file> holds (0 if none), and the offset moved past them
+# alone: what the log held when asked, and of that its complete lines, so
+# a line still being written is read whole the next time.
+log_since() {
+    local at size
+    at=$(cat "$2" 2>/dev/null || echo 0)
+    size=$(stat -c %s "$1" 2>/dev/null || echo 0)
+    [ "$size" -ge "$at" ] || at=0
+    tail -c +"$(( at + 1 ))" "$1" 2>/dev/null | head -c "$(( size - at ))" | LC_ALL=C awk -v n="$(( size - at ))" -v at="$at" -v off="$2" '
+        NR > 1 { print prev }
+        { prev = $0; used += length($0) + 1 }
+        END {
+            if (NR > 0 && used == n) print prev
+            else if (NR > 0) used -= length(prev) + 1
+            printf "%.0f\n", at + used > off
+        }'
+}
+
+# console_events <celld's event names>: the WARN and ERROR lines of
+# celld's log on stdin, counted, as a JSON object.
 #
 # - celld's own lines by their event, when it is one of celld's own event
 #   names (the list home-build.sh takes from celld's source at its pin);
 #   any other is `other`. A line's text is never what is counted, so a
 #   message that carries someone's words names nothing here.
-# - a cell's console.warn and console.error lines (celld logs them at INFO
-#   under `cell_console`, their words after the level) as `app.warn` and
-#   `app.error`, how many alone.
+# - a cell's console lines that celld logs as errors and warnings (at INFO
+#   under `cell_console`, `ERROR ` or `WARN ` before their words) as
+#   `app.error` and `app.warn`, how many alone.
 #
 # celld's lines are tracing's: `<time> <LEVEL> <target>: <message> <fields>`,
 # with no spans, so the level and target are where awk reads them.
 console_events() {
-    tail -c +"$(( $2 + 1 ))" "$1" 2>/dev/null | awk -v names="$3" '
+    awk -v names="$1" '
         BEGIN { while ((getline n < names) > 0) known[n] = 1 }
         $3 == "cell_console:" && $2 == "INFO" {
             if ($4 == "ERROR") seen["app.error"]++
