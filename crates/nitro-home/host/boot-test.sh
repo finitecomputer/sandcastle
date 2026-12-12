@@ -51,7 +51,7 @@ on_disk() { docker run --rm -v "$work/disk:/var/lib/fragment-home" "$name" "$@";
 # the fake S3's buckets and the record of the calls (/aws/calls, and what
 # OpenBao was seeded with, /aws/bao.seeded): root's too
 on_aws() { docker run --rm -v "$work/aws:/aws" "$name" "$@"; }
-boots=(again wake newdisk lost lost-counter old)
+boots=(again wake newdisk lost lost-counter old missing race-list race-put)
 cleanup() {
     docker rm -f "$name" "${boots[@]/#/$name-}" > /dev/null 2>&1 || true
     docker run --rm -v "$work:/w" "$name" find /w -mindepth 1 -delete > /dev/null 2>&1 || true
@@ -75,6 +75,8 @@ stub nitro-key 'case "$1" in
             # its wrapped form the key in base64, opened again by wake
             if [ "$m" = new ]; then k=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n"); w=$(printf %s "$k" | base64 -w0); else k=$(printf %s "$w" | base64 -d); fi
             echo "kms $m ${STUB_BOOT:-}" >> /aws/calls
+            # its file made new, never over one (create_new)
+            [ ! -e "$out" ] || { echo "nitro-key: $out: File exists" >&2; exit 1; }
             printf %s "$k" > "$out"
             echo "{\"wrapped\":\"$w\"}" ;;
 esac'
@@ -216,6 +218,19 @@ def answer(code, body=b""):
 if user != {"c": "cid", "b": "id"}.get(bucket):
     answer(403)
 root = f"/aws/s3/{bucket}"
+# another start of the same home, keeping its key (STUB_WINNER's, wrapped
+# as the nitro-key stand-in wraps) beside the counter just before this
+# boot lists the counter's prefix (list) or writes its own (put)
+race = os.environ.get("STUB_S3_RACE", "")
+won = os.path.join(root, "homes/t1/home-key")
+def winner():
+    import base64
+    os.makedirs(os.path.dirname(won), exist_ok=True)
+    open(won, "wb").write(base64.b64encode(os.environ["STUB_WINNER"].encode()))
+if race == "list" and bucket == "c" and rest.startswith("?") and not os.path.exists(won):
+    winner()
+if race == "put" and bucket == "c" and method == "PUT" and rest.endswith("home-key") and not os.path.exists(won):
+    winner()
 if rest.startswith("?"):
     q = dict(p.split("=", 1) for p in rest[1:].split("&"))
     prefix = q.get("prefix", "").replace("%2F", "/")
@@ -223,7 +238,8 @@ if rest.startswith("?"):
     answer(200, f"<ListBucketResult><KeyCount>{min(n, int(q.get('max-keys', 1000)))}</KeyCount></ListBucketResult>".encode())
 path = os.path.join(root, rest)
 if method == "GET":
-    answer(200, open(path, "rb").read()) if os.path.isfile(path) else answer(404)
+    # a missing object: 403 where the reader may list only its own prefix
+    answer(200, open(path, "rb").read()) if os.path.isfile(path) else answer(int(os.environ.get("STUB_S3_MISSING", "404")))
 if method == "PUT":
     if "If-None-Match: *" in headers and os.path.exists(path):
         answer(412)
@@ -425,16 +441,51 @@ ok "a new disk: the key from beside the counter, opened by KMS; the host secret 
 # fleet bucket, then beside the counter: refused, no key made or kept
 on_aws sh -c 'rm /aws/s3/c/homes/t1/home-key && mkdir -p /aws/s3/b/homes/t1/sealed && echo x > /aws/s3/b/homes/t1/sealed/x'
 for b in lost lost-counter; do
-    [ "$b" = lost ] || on_aws sh -c 'rm -r /aws/s3/b/homes/t1/sealed && echo head > /aws/s3/c/homes/t1/bucket'
+    # beside the counter, a missing object answers 403
+    missing=404
+    [ "$b" = lost ] || { on_aws sh -c 'rm -r /aws/s3/b/homes/t1/sealed && echo head > /aws/s3/c/homes/t1/bucket'; missing=403; }
     blank "$b"
-    boot_to_secrets "$b" "$work/vdd-$b" "$work/disk-$b"
-    [ "$(tail -n 1 "$work/console-$b")" = "home: failed: the home's key is not beside its bucket's counter, and the home holds data: refused, no key made" ] \
+    boot_to_secrets "$b" "$work/vdd-$b" "$work/disk-$b" -e STUB_S3_MISSING=$missing
+    [ "$(tail -n 1 "$work/console-$b")" = "home: failed: the home's key is not beside its bucket's counter ($missing), and the home holds data: refused, no key made" ] \
         || { cat "$work/console-$b"; fail "a home whose key is gone, holding data, is refused ($b)"; }
     [ "$(kms_of "$b")" = "wake new " ] || fail "no key made for the home, the bundle's opened and the disk's made alone ($b): $(kms_of "$b")"
     ! on_aws test -e /aws/s3/c/homes/t1/home-key || fail "nothing kept beside the counter ($b)"
     ! grep -q "^s3 $b .* PUT " <<< "$(on_aws cat /aws/calls)" || fail "nothing written ($b)"
 done
-ok "a home whose key is gone, holding data in the fleet bucket or beside its counter: refused, no key made, nothing written"
+ok "a home whose key is gone, holding data in the fleet bucket or beside its counter (missing objects 404 or 403): refused, no key made, nothing written"
+
+# a first boot where a missing object answers 403 (a reader that may list
+# only its own prefix): the listings decide, and a key is made and kept
+on_aws rm -rf /aws/s3/c/homes /aws/s3/b/homes
+blank missing
+boot_to_secrets missing "$work/vdd-missing" "$work/disk-missing" -e STUB_S3_MISSING=403
+grep -qxF "home: secrets made (the home's key: new)" "$work/console-missing" || { cat "$work/console-missing"; fail "a first boot whose missing key answers 403 makes one"; }
+calls=$(on_aws cat /aws/calls)
+[ "$(key_calls missing | awk '{ print $4, $6 }')" = "GET 403
+GET 200
+GET 200
+PUT 200" ] || fail "a 403 read, both prefixes listed, the key kept: $(key_calls missing)"
+ok "a first boot whose missing key answers 403: both prefixes listed empty, a key made and kept"
+
+# a first boot outrun by another start of the same home, which keeps its
+# key after this boot's read and before its listing (list), or after its
+# listing and before its write (put): the other's key taken, none kept
+# over it, and this boot's own made-and-lost one never used
+winner=$(printf 'ab%.0s' $(seq 32))
+for b in race-list race-put; do
+    on_aws rm -rf /aws/s3/c/homes /aws/s3/b/homes
+    blank "$b"
+    boot_to_secrets "$b" "$work/vdd-$b" "$work/disk-$b" -e STUB_S3_RACE="${b#race-}" -e STUB_WINNER="$winner"
+    grep -qxF "home: secrets made (the home's key: its bucket's)" "$work/console-$b" || { cat "$work/console-$b"; fail "a first boot outran takes the other's key ($b)"; }
+    [ "$(docker run --rm -v "$work/disk-$b:/d" "$name" cat /d/home.key)" = "$winner" ] || fail "the other start's key, on this disk ($b)"
+    [ "$(on_aws cat /aws/s3/c/homes/t1/home-key | base64 -d)" = "$winner" ] || fail "the other start's key, still the one beside the counter ($b)"
+done
+calls=$(on_aws cat /aws/calls)
+[ "$(kms_of race-list)" = "wake new wake " ] || fail "outrun before its listing: no key made, the other's opened: $(kms_of race-list)"
+[ "$(key_calls race-list | awk '{ print $4, $6 }' | tr '\n' ' ')" = "GET 404 GET 200 GET 200 " ] || fail "outrun before its listing: read, listed, read again: $(key_calls race-list)"
+[ "$(kms_of race-put)" = "wake new new wake " ] || fail "outrun before its write: its own made, the other's opened: $(kms_of race-put)"
+[ "$(key_calls race-put | awk '{ print $4, $6 }' | tr '\n' ' ')" = "GET 404 GET 200 GET 200 PUT 412 GET 200 " ] || fail "outrun before its write: refused over the other's, read again: $(key_calls race-put)"
+ok "a first boot outrun by another start of the home, before its listing or before its write: the other's key, on its disk, none kept over it"
 
 # a bundle rendered before the home made its own secrets: refused
 blank old

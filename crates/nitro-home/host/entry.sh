@@ -217,35 +217,53 @@ s3_empty() {
     [ "$code" = 200 ] || die "the $1 bucket could not be listed ($code)"
     grep -q '<KeyCount>0</KeyCount>' /run/fragment-home/listed
 }
+key=/run/fragment-home/home.key
+wrapped=/run/fragment-home/home-key.wrapped
+# 0 when the wrapped key beside the counter is read into $wrapped. One
+# missing answers 404, or 403 to a reader that may list only its own
+# prefix: either is "none here", for the listing to decide
+kept() {
+    kept_code=$(s3 counter GET "${kept_in}home-key" $wrapped)
+    case "$kept_code" in
+        200) return 0 ;;
+        403|404) rm -f $wrapped; return 1 ;;
+        *) die "the home's key could not be read from beside its bucket's counter ($kept_code)" ;;
+    esac
+}
+# the key KMS releases for the one read, into $key (nitro-key makes its
+# file new, never over one)
+woken() {
+    rm -f $key
+    /usr/local/bin/nitro-key wake --wrapped "$(cat $wrapped)" --out $key > /dev/null || die "the home's key: KMS released nothing"
+    key_from="its bucket's"
+}
 if [ -s $STATE/home.key ]; then
     key_from="this disk's"
+elif kept; then
+    woken
+elif ! { s3_empty counter "$kept_in" && s3_empty fleet "$fleet_prefix"; }; then
+    # the home holds something: its key, if another start of it kept one
+    # since the read above; otherwise none is made over its data
+    kept || die "the home's key is not beside its bucket's counter ($kept_code), and the home holds data: refused, no key made"
+    woken
 else
-    code=$(s3 counter GET "${kept_in}home-key" /run/fragment-home/home-key.wrapped)
+    /usr/local/bin/nitro-key new --out $key > /run/fragment-home/home-key.json || die "a new home's key"
+    jq -r '.wrapped // empty' /run/fragment-home/home-key.json > $wrapped
+    [ -s $wrapped ] || die "KMS gave no wrapped key for the home"
+    # kept before anything is sealed with it, and never over another
+    code=$(s3 counter PUT "${kept_in}home-key" /dev/null -H 'If-None-Match: *' --data-binary @$wrapped)
     case "$code" in
-        200)
-            /usr/local/bin/nitro-key wake --wrapped "$(cat /run/fragment-home/home-key.wrapped)" --out /run/fragment-home/home.key > /dev/null || die "the home's key: KMS released nothing"
-            key_from="its bucket's" ;;
-        404)
-            s3_empty counter "$kept_in" && s3_empty fleet "$fleet_prefix" ||
-                die "the home's key is not beside its bucket's counter, and the home holds data: refused, no key made"
-            /usr/local/bin/nitro-key new --out /run/fragment-home/home.key > /run/fragment-home/home-key.json || die "a new home's key"
-            jq -r '.wrapped // empty' /run/fragment-home/home-key.json > /run/fragment-home/home-key.wrapped
-            [ -s /run/fragment-home/home-key.wrapped ] || die "KMS gave no wrapped key for the home"
-            # kept before anything is sealed with it, and never over another
-            code=$(s3 counter PUT "${kept_in}home-key" /dev/null -H 'If-None-Match: *' --data-binary @/run/fragment-home/home-key.wrapped)
-            case "$code" in
-                200) key_from=new ;;
-                412)
-                    # another start of this home kept one first: that one
-                    [ "$(s3 counter GET "${kept_in}home-key" /run/fragment-home/home-key.wrapped)" = 200 ] || die "the home's key: kept by another start, and not read back"
-                    /usr/local/bin/nitro-key wake --wrapped "$(cat /run/fragment-home/home-key.wrapped)" --out /run/fragment-home/home.key > /dev/null || die "the home's key: KMS released nothing"
-                    key_from="its bucket's" ;;
-                *) die "the home's new key could not be kept beside its bucket's counter ($code)" ;;
-            esac ;;
-        *) die "the home's key could not be read from beside its bucket's counter ($code)" ;;
+        200) key_from=new ;;
+        # another start of this home kept one first: that one
+        412) kept || die "the home's key: kept by another start, and not read back ($kept_code)"; woken ;;
+        *) die "the home's new key could not be kept beside its bucket's counter ($code)" ;;
     esac
-    install -m 600 /run/fragment-home/home.key $STATE/home.key
-    rm -f /run/fragment-home/home.key /run/fragment-home/home-key.json /run/fragment-home/home-key.wrapped /run/fragment-home/listed
+fi
+if [ "$key_from" != "this disk's" ]; then
+    # whole or not at all: a disk holding part of a key would refuse
+    # every wake after
+    install -m 600 $key $STATE/home.key.new && sync $STATE/home.key.new && mv -f $STATE/home.key.new $STATE/home.key || die "the home's key could not be kept on its disk"
+    rm -f $key /run/fragment-home/home-key.json $wrapped /run/fragment-home/listed
 fi
 install -m 600 $STATE/home.key /run/fragment-home/home.key
 /usr/local/bin/nitro-home-guest made --key-file /run/fragment-home/home.key --out "$S" > /dev/null || die "the home's own secrets"
