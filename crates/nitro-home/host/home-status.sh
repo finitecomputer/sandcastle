@@ -7,7 +7,8 @@
 # For each home on it (each `nitro-home*.service`): its state, restarts,
 # time up, the slot it runs, its last boot's time to serve, its door's
 # account count, its last stats line (the home's own counts and sizes),
-# and the boots, refusals and failures in its console over the last hour.
+# and the boots, failures, and its stats lines' warnings and errors and
+# refused computer starts summed, over the last hour.
 # Then the computers' engine (its health), the SNI router (for several
 # homes: its connections now and since its start, per home, and those
 # closed for want of a home), the Nitro pool (CPUs, memory, PCIe slots
@@ -27,14 +28,17 @@ for unit in $(systemctl list-units --all --plain --no-legend 'nitro-home*.servic
     stats=$(echo "$lines" | sed -n 's/.*home: stats \({.*}\)$/\1/p' | tail -n 1)
     hour=$(journalctl -u "$unit" --since "-1 hour" -o cat --no-pager 2>/dev/null || true)
     count() { echo "$hour" | grep -cE "$1" || true; }
+    # the home's own counts (its stats lines, a minute each), summed: its
+    # console carries no line of celld's or the bridge's (console.sh)
+    sum_stats() { echo "$hour" | sed -n 's/.*home: stats \({.*}\)$/\1/p' | jq -s "map($1) | add // 0" 2>/dev/null || echo 0; }
     slot=$(basename "$(readlink -f "$(dirname "$(show ExecStart | sed -n 's/.*path=\([^ ;]*\).*/\1/p')")" 2>/dev/null)" 2>/dev/null || true)
     homes+=("$(jq -cn --arg unit "$unit" --arg state "$(show ActiveState)" --argjson restarts "$(show NRestarts)" \
         --arg since "$(show ActiveEnterTimestamp)" --arg slot "$slot" --arg serve_ms "${serve_ms:-}" --arg certificate "${certificate:-}" --arg accounts "${accounts:-}" \
         --argjson stats "${stats:-null}" --argjson boots "$(count 'home: started')" --argjson failed "$(count 'home: failed|"home":"(failed|lost)"')" \
-        --argjson errors "$(count ' ERROR |cell_console: ERROR')" --argjson refused "$(count 'refused, destroyed|is no image this home runs')" \
+        --argjson errors "$(sum_stats '.events // {} | to_entries | map(.value) | add // 0')" --argjson refused "$(sum_stats '.computer_starts_refused // 0')" \
         '{unit: $unit, state: $state, restarts: $restarts, since: $since, slot: $slot,
           serve_ms: ($serve_ms | tonumber? // null), certificate: (if $certificate == "" then null else $certificate end), door_accounts: ($accounts | tonumber? // null), stats: $stats,
-          last_hour: {boots: $boots, failed: $failed, error_lines: $errors, computer_starts_refused: $refused}}')")
+          last_hour: {boots: $boots, failed: $failed, warn_error_lines: $errors, computer_starts_refused: $refused}}')")
 done
 engine=$(curl -s -m 5 --unix-socket /var/lib/sandcastle-engine/engine.sock http://engine/v1/health 2>/dev/null | jq -c 'del(.ca_pem)' 2>/dev/null || echo null)
 read_pool() { cat "$pool/$1" 2>/dev/null || echo 0; }
