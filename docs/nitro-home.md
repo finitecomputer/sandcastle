@@ -500,14 +500,20 @@ records, one for each `accounturi`, then the old one removed.
 ## Computers
 
 Lane A's engine (sandcastle's Nitro backend) runs on the parent.
-`sandcastle-bridge` carries its sockets over vsock (ports 5000 to 5002 on
-the home's CID), and celld reaches the engine as it reaches the krun engine
+`sandcastle-bridge` carries its sockets over vsock (ports 5000 and 5001 on
+the host's CID, and the computers' egress sessions into the home on 5003),
+and celld reaches the engine as it reaches the krun engine
 (`CELLD_CONTAINER_ENGINE=krun:/run/sandcastle/engine.sock`). With no engine
 (`HOME_ENGINE=none`), fragments and apps work, and a computer is refused,
 typed.
 
 Each computer is reached over its attested session alone (lane A's PR 6),
-and its egress runs through the home (PR 8: port 5003, the home's CA). The
+and its egress runs through the home (PR 8: port 5003, the home's CA). Its
+intercepts (the calls celld answers for it, signed as its agent, with the
+owner's tokens) reach celld's handler inside the home over that same
+session. No port lets the parent reach that handler: the bridge refuses
+`--intercepts` beside `--sessions`, since the handler trusts its caller to
+say which computer is calling. The
 home's bridge claims a computer at its start against the PCR0s pinned in
 the home's image (`/opt/fragment-home/pins`): a start of any other image
 is refused, and counts as a failed start.

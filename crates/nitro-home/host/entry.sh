@@ -195,8 +195,8 @@ pids+=($!)
 pids+=($!)
 
 # the parent's container engine (sandcastle's, its Nitro backend), over
-# vsock: sandcastle-bridge's home half serves the engine's sockets here and
-# relays the engine's intercepts to celld (docs/nitro-home.md, "Computers")
+# vsock: sandcastle-bridge's home half serves the engine's sockets here
+# (docs/nitro-home.md, "Computers")
 engine=none
 case "$HOME_ENGINE" in
     none) ;;
@@ -205,10 +205,12 @@ case "$HOME_ENGINE" in
         # each computer is reached over its attested session alone (lane
         # A's PR 6), claimed at its start against the PCR0s pinned in this
         # image (measured: a new computer image's pin is a new home image,
-        # since nothing can exec into this home to change a file)
-        # celld's intercept socket, as celld names it for CELLD_NODE=home
-        # (`intercepts-` and the first 6 hex of the node's SHA-256)
-        /usr/local/bin/sandcastle-bridge home --intercepts $STATE/celld/intercepts-$(printf %s home | sha256sum | cut -c1-6).sock --sessions $STATE/sessions --pins /opt/fragment-home/pins > $LOG/bridge.log 2>&1 3>&- &
+        # since nothing can exec into this home to change a file). Its
+        # intercepts reach celld inside the home, over its own egress
+        # session: no --intercepts, which would open vsock 5002 to celld's
+        # handler, where the parent could call as any computer (the bridge
+        # refuses it with --sessions)
+        /usr/local/bin/sandcastle-bridge home --sessions $STATE/sessions --pins /opt/fragment-home/pins > $LOG/bridge.log 2>&1 3>&- &
         pids+=($!)
         for _ in $(seq 100); do [ -S /run/sandcastle/engine.sock ] && break; sleep 0.05; done
         engine=krun:/run/sandcastle/engine.sock ;;
