@@ -1,7 +1,9 @@
 #!/bin/bash
 # The home's workload (docs/nitro-home.md, "A boot"), run by sandcastle's
 # guest as the PID namespace's first process. Each step says "home:
-# <step>" on stdout, which the parent's launcher times as it arrives.
+# <step>" on stdout, which the parent's launcher times as it arrives. That
+# console is the parent's, so it carries steps and counts alone; every
+# other line stays in the home (console.sh).
 #
 #   1. The clock from the NSM (the hypervisor's signed time; a
 #      confidential guest boots at 1970, and every TLS check needs it).
@@ -34,7 +36,15 @@
 # durable in the bucket, its computers kept running for the next start),
 # then the rest, the disk closed last.
 set -euo pipefail
-say() { echo "home: $*"; }
+# The console first: before it, nothing is said, and no program's words
+# reach the parent (stderr goes nowhere until the console's file has it;
+# if that fails, the console says so in a fixed line). Its file is on a
+# tmpfs until the data disk opens (step 4), then on the disk.
+exec 2> /dev/null
+{ mkdir -p /run/fragment-home &&
+    { mountpoint -q /run/fragment-home || mount -t tmpfs -o mode=0700,size=64m tmpfs /run/fragment-home; } &&
+    . /opt/fragment-home/console.sh &&
+    console_open /run/fragment-home/boot.log; } || { echo "home: failed: its console"; exit 1; }
 # ms since t0, set once the clock is (before it, the clock reads 1970)
 ms_since() { echo $(( (10#$(date +%s%N) - 10#$1) / 1000000 )); }
 die() { say "failed: $*"; exit 1; }
@@ -51,10 +61,10 @@ t0=$(date +%s%N)
 # celld holds a file per resident cell: room for many fragments
 ulimit -n 65536
 # Nothing secret is written to the root: its upper layer is the plain
-# scratch disk on the parent. Secrets and temporary files go to tmpfs; the
-# home's state (its certificates among it) to its encrypted disk.
-mkdir -p /run/fragment-home /var/lib/fragment-home
-mountpoint -q /run/fragment-home || mount -t tmpfs -o mode=0700,size=64m tmpfs /run/fragment-home
+# scratch disk on the parent. Secrets and temporary files go to tmpfs
+# (/run/fragment-home, mounted above); the home's state (its certificates
+# among it) to its encrypted disk.
+mkdir -p /var/lib/fragment-home
 mountpoint -q /tmp || mount -t tmpfs -o mode=1777,size=1g tmpfs /tmp
 mkdir -p /run/fragment-home/celld
 
@@ -99,12 +109,17 @@ fi
 mount -o noatime /dev/mapper/home $STATE
 mkdir -p $STATE/celld $STATE/macrofiche $STATE/door $STATE/caddy $STATE/log
 LOG=$STATE/log
+# from here, every line but the console's is on the encrypted disk
+console_move $LOG/home.log
 say "disk mounted (new=$new)"
 # how many accounts the door holds, a count and nothing else: with no
 # exec, the only way to see from outside that they came through a change
 say "door: $(grep -o '"created_at_s"' $STATE/door/accounts.json 2>/dev/null | wc -l) accounts"
 
 pids=()
+# Stops every service, then closes the data disk: succeeds once the disk is
+# closed. Nothing may hold a file on it by then, this script's own log
+# included.
 stop_all() {
     # celld first: its handoff makes the last write durable in the bucket.
     # Its computers outlive it however it stops (CELLD_KEEP_CONTAINERS
@@ -118,21 +133,37 @@ stop_all() {
         fi
         wait "$celld_pid" 2>/dev/null || true
     fi
-    [ -n "${stats_pid:-}" ] && kill "$stats_pid" 2>/dev/null || true
+    if [ -n "${stats_pid:-}" ]; then
+        pkill -TERM -P "$stats_pid" 2>/dev/null || true
+        kill -TERM "$stats_pid" 2>/dev/null || true
+    fi
     for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
-    for p in "${pids[@]}"; do wait "$p" 2>/dev/null || true; done
-    [ -n "${bao_pid:-}" ] && kill -TERM "$bao_pid" 2>/dev/null || true
+    [ -z "${bao_pid:-}" ] || kill -TERM "$bao_pid" 2>/dev/null || true
+    for p in ${stats_pid:-} "${pids[@]}" ${bao_pid:-}; do wait "$p" 2>/dev/null || true; done
+    # what is left (a loop's sleep or download, a service's own child, and
+    # theirs): sandcastle's guest starts this script as its PID namespace's
+    # first process, and from there `kill -1` reaches every other process
+    # in the namespace and nothing outside it; elsewhere (a test's shell),
+    # its children alone
+    if [ $$ = 1 ]; then
+        kill -TERM -1 2>/dev/null || true
+        for _ in $(seq 50); do kill -0 -1 2>/dev/null || break; sleep 0.1; done
+        kill -KILL -1 2>/dev/null || true
+        for _ in $(seq 20); do kill -0 -1 2>/dev/null || break; sleep 0.1; done
+    else
+        for _ in $(seq 50); do pkill -TERM -P $$ 2>/dev/null || break; sleep 0.1; done
+    fi
+    console_leave /run/fragment-home/stop.log
     sync
-    umount $STATE 2>/dev/null || true
-    dmsetup remove home 2>/dev/null || true
+    umount $STATE && dmsetup remove home
 }
-trap 'say stopping; stop_all; say stopped; exit 0' TERM INT
+trap 'say stopping; if stop_all; then say stopped; else say "stopped, its data disk left open (held)"; fi; exit 0' TERM INT
 
 # 5. OpenBao, in memory: the node's secrets backend (celld reads the
 # Secrets Store's bindings from it), seeded from the bundle at each boot
 cat $R/hosts >> /etc/hosts
 root=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
-BAO_DEV_ROOT_TOKEN_ID=$root /usr/local/bin/bao server -dev -dev-listen-address=127.0.0.1:8200 -dev-no-store-token > $LOG/bao.log 2>&1 &
+BAO_DEV_ROOT_TOKEN_ID=$root /usr/local/bin/bao server -dev -dev-listen-address=127.0.0.1:8200 -dev-no-store-token > $LOG/bao.log 2>&1 3>&- &
 bao_pid=$!
 export BAO_ADDR=http://127.0.0.1:8200
 for _ in $(seq 100); do curl -sf $BAO_ADDR/v1/sys/health > /dev/null && break; sleep 0.1; done
@@ -147,11 +178,11 @@ unset BAO_TOKEN root
 say "openbao seeded ($(ls "$S"/store | wc -l) secrets)"
 
 # 6. the services beside celld
-/usr/local/bin/macrofiche serve --config $R/macrofiche.json > $LOG/macrofiche.out 2> $LOG/macrofiche.log &
+/usr/local/bin/macrofiche serve --config $R/macrofiche.json > $LOG/macrofiche.out 2> $LOG/macrofiche.log 3>&- &
 pids+=($!)
-/usr/local/bin/fragment-identity-door --config $R/door.json 2> $LOG/door.log &
+/usr/local/bin/fragment-identity-door --config $R/door.json 2> $LOG/door.log 3>&- &
 pids+=($!)
-/usr/local/bin/nitro-home-guest ask --listen 127.0.0.1:8805 --platform "$HOME_PLATFORM" --suffix "$HOME_SUFFIX" --cell 127.0.0.1:8080 2> $LOG/ask.log &
+/usr/local/bin/nitro-home-guest ask --listen 127.0.0.1:8805 --platform "$HOME_PLATFORM" --suffix "$HOME_SUFFIX" --cell 127.0.0.1:8080 2> $LOG/ask.log 3>&- &
 pids+=($!)
 
 # the parent's container engine (sandcastle's, its Nitro backend), over
@@ -168,7 +199,7 @@ case "$HOME_ENGINE" in
         # since nothing can exec into this home to change a file)
         # celld's intercept socket, as celld names it for CELLD_NODE=home
         # (`intercepts-` and the first 6 hex of the node's SHA-256)
-        /usr/local/bin/sandcastle-bridge home --intercepts $STATE/celld/intercepts-$(printf %s home | sha256sum | cut -c1-6).sock --sessions $STATE/sessions --pins /opt/fragment-home/pins > $LOG/bridge.log 2>&1 &
+        /usr/local/bin/sandcastle-bridge home --intercepts $STATE/celld/intercepts-$(printf %s home | sha256sum | cut -c1-6).sock --sessions $STATE/sessions --pins /opt/fragment-home/pins > $LOG/bridge.log 2>&1 3>&- &
         pids+=($!)
         for _ in $(seq 100); do [ -S /run/sandcastle/engine.sock ] && break; sleep 0.05; done
         engine=krun:/run/sandcastle/engine.sock ;;
@@ -196,9 +227,10 @@ if [ "$(cat $STATE/bucket-sealed 2>/dev/null || true)" = "$SEALED" ]; then
     say "the bucket sealed (this disk saw it)"
 else
     m0=$(date +%s%N)
-    /usr/local/bin/celld seal-bucket migrate --from "$HOME_BUCKET" --to "$SEALED" --region "$HOME_REGION" > $LOG/seal-migrate.log 2>&1 || { tail -c 2000 $LOG/seal-migrate.log; die "the bucket's migration"; }
+    # its log names objects, so it stays here; the console gets its counts
+    /usr/local/bin/celld seal-bucket migrate --from "$HOME_BUCKET" --to "$SEALED" --region "$HOME_REGION" > $LOG/seal-migrate.log 2>&1 3>&- || die "the bucket's migration (its log is on the home's disk)"
     echo "$SEALED" > $STATE/bucket-sealed
-    say "the bucket sealed in $(ms_since "$m0") ms ($(tail -n 1 $LOG/seal-migrate.log | tr -cd '[:alnum:] ,:.()-' | cut -c1-100))"
+    say "the bucket sealed in $(ms_since "$m0") ms ($(sed -n 's/.*sealed: \([0-9]*\) objects, \([0-9]*\) bytes.*/\1 objects, \2 bytes/p' $LOG/seal-migrate.log | tail -n 1))"
 fi
 export AWS_REGION=$HOME_REGION CELLD_BUCKET=$SEALED
 # A home is one node: nothing to balance (CELLD_REBALANCE_INTERVAL_MS=0),
@@ -225,9 +257,9 @@ if [ "$(cat $STATE/deployed 2>/dev/null || true)" != "$release" ]; then
     for w in admin cleaner; do
         f=$R/cell/wrangler.$w.home.jsonc
         [ -f $f ] || continue
-        ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $f --named --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy ($w)"; }
+        ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $f --named --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 3>&- || die "celld deploy ($w; its log is on the home's disk)"
     done
-    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 || { tail -c 2000 $LOG/deploy.log; die "celld deploy"; }
+    ( cd $STATE && CELLD_ESBUILD=/usr/local/bin/esbuild CELLD_CONTAINER_ENGINE=$engine /usr/local/bin/celld deploy $R/cell/wrangler.home.jsonc --bucket "$SEALED" --region "$HOME_REGION" ) >> $LOG/deploy.log 2>&1 3>&- || die "celld deploy (its log is on the home's disk)"
     echo "$release" > $STATE/deployed
     say "deployed $release in $(ms_since "$d0") ms"
 fi
@@ -236,10 +268,11 @@ CELLD_TRUST_FORWARDED_HEADERS=1 CELLD_DURABILITY=bucket CELLD_SHUTDOWN_TOTAL_MS=
 CELLD_REBALANCE_INTERVAL_MS=0 CELLD_FLEET_SAMPLE_MS=${HOME_FLEET_SAMPLE_MS:-600000} CELLD_TTL_MS=${HOME_LEASE_TTL_MS:-300000} \
 CELLD_FACET_MAX_BYTES=20971520 CELLD_DYNAMIC_LOCKDOWN=1 CELLD_MAX_CELL_REQUESTS=512 \
     /usr/local/bin/celld --no-control-plane --listen 127.0.0.1:8080 --internal-listen 127.0.0.1:8081 --region "$HOME_REGION" \
-    > >(tee -a $LOG/celld.log | grep --line-buffered -E " (WARN|ERROR) |listening|panicked|^Error|^Caused by|^ +[0-9]+: ") 2>&1 &
+    >> $LOG/celld.log 2>&1 3>&- &
 celld_pid=$!
 # celld's whole log, the cell's lines among them, stays on the home's
-# disk; the parent sees its warnings and errors
+# disk; the parent sees only the counts of its warnings and errors (the
+# stats line, step 9)
 unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 # celld answers once it is ready: after a crash, that is once it has taken
 # back what the stopped node held, which grows with the home's cells; its
@@ -261,7 +294,7 @@ say "celld serving in $(ms_since "$t0") ms from the clock"
 # the file), or one for the home's name and its fragments' wildcard, which
 # the operator's issuer gets for a key made here (`wildcard`).
 certificate=$(cat $R/certificate 2>/dev/null || echo acme)
-caddy_run() { XDG_DATA_HOME=$STATE/caddy XDG_CONFIG_HOME=$STATE/caddy exec /usr/local/bin/caddy run --config $R/Caddyfile --adapter caddyfile "$@" > $LOG/caddy.out 2>&1; }
+caddy_run() { XDG_DATA_HOME=$STATE/caddy XDG_CONFIG_HOME=$STATE/caddy exec /usr/local/bin/caddy run --config $R/Caddyfile --adapter caddyfile "$@" > $LOG/caddy.out 2>&1 3>&-; }
 case "$certificate" in
 acme)
     caddy_run &
@@ -323,30 +356,32 @@ fi
 # 9. its numbers, a line a minute on the console (docs/nitro-home.md,
 # "Logs and numbers"): counts and sizes alone, never a name, a path or a
 # message, so the parent learns the home's health and nothing of anyone's.
-# Its errors are counted by their event's name, from celld's log since the
-# line before.
+# celld's warnings and errors are counted by their event's name, from its
+# log since the line before (console.sh's console_events: celld's own event
+# names alone, a cell's console lines by their level).
 stats_line() {
-    local cells version gen isolates mem_total mem_avail load disk_used disk_free rss events
+    local cells version gen isolates mem_total mem_avail load disk_used disk_free rss events refused
     read -r cells version gen isolates < <(curl -s -m 5 http://127.0.0.1:8081/state | jq -r '[(.deployment.cells // {} | length), (.deployment.version // "-"), (.deployment.generation // "-"), (.deployment.isolates // {} | tostring)] | @tsv' 2>/dev/null || echo "- - - -")
     mem_total=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo)
     mem_avail=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
     load=$(cut -d' ' -f1 /proc/loadavg)
     read -r disk_used disk_free < <(df -m --output=used,avail $STATE | tail -n 1)
     rss=$(awk '/^VmRSS:/ {print int($2/1024)}' /proc/$celld_pid/status 2>/dev/null || echo 0)
-    # each WARN and ERROR line since the last minute, counted by its event's name
-    # since the last line's offset, kept in a file: this runs in $(…), whose
+    # each WARN and ERROR line since the last minute, counted, from the
+    # offset the last line reached, kept in a file: this runs in $(…), whose
     # variables do not outlive it
-    local stats_at; stats_at=$(cat /run/fragment-home/stats-at 2>/dev/null || echo 0)
-    events=$(tail -c +$((stats_at + 1)) $LOG/celld.log 2>/dev/null | grep -E ' (WARN|ERROR) |"level":"(warn|error)"|cell_console: ERROR' \
-        | grep -oE 'event="[a-z0-9_.-]+"|"event":"[a-z0-9_.-]+"' | tr -d '"' | sed 's/^event[=:]//' | sort | uniq -c \
-        | awk 'BEGIN { printf "{" } { printf "%s\"%s\":%d", (NR > 1 ? "," : ""), $2, $1 } END { printf "}" }')
-    stat -c %s $LOG/celld.log > /run/fragment-home/stats-at 2>/dev/null || true
+    events=$(log_since $LOG/celld.log /run/fragment-home/stats-at | console_events /opt/fragment-home/celld-events)
+    # the computers whose start the bridge refused, how many alone: an
+    # image this home doesn't pin (`refused:`, no computer booted) or one
+    # that didn't attest (`refused, destroyed:`)
+    refused=$(log_since $LOG/bridge.log /run/fragment-home/bridge-at | grep -cE '^sandcastle-bridge: [^ ]+: refused(, destroyed)?: ' || true)
     jq -cn --argjson cells "${cells:-0}" --arg version "$version" --arg generation "$gen" --argjson isolates "${isolates:-null}" \
         --argjson mem_total "$mem_total" --argjson mem_avail "$mem_avail" --argjson load "$load" \
-        --argjson disk_used "$disk_used" --argjson disk_free "$disk_free" --argjson celld_rss "$rss" --argjson events "${events:-{\}}" \
-        '{cells: $cells, deployment: {version: $version, generation: $generation}, isolates: $isolates, mem_mib: {total: $mem_total, available: $mem_avail}, load1: $load, data_mib: {used: $disk_used, free: $disk_free}, celld_rss_mib: $celld_rss, events: $events}' 2>/dev/null
+        --argjson disk_used "$disk_used" --argjson disk_free "$disk_free" --argjson celld_rss "$rss" --argjson events "${events:-{\}}" --argjson refused "${refused:-0}" \
+        '{cells: $cells, deployment: {version: $version, generation: $generation}, isolates: $isolates, mem_mib: {total: $mem_total, available: $mem_avail}, load1: $load, data_mib: {used: $disk_used, free: $disk_free}, celld_rss_mib: $celld_rss, events: $events, computer_starts_refused: $refused}' 2>/dev/null
 }
-stat -c %s $LOG/celld.log > /run/fragment-home/stats-at 2>/dev/null || echo 0 > /run/fragment-home/stats-at
+log_mark $LOG/celld.log /run/fragment-home/stats-at
+log_mark $LOG/bridge.log /run/fragment-home/bridge-at
 # and, for a wildcard home, its certificate: while the one in use is due
 # for renewal (or no longer serves), the issuer's next answer is looked for
 ( said=false; if [ "$certificate" != acme ] || [ -s "$account" ]; then said=true; fi
@@ -362,5 +397,5 @@ set +e
 wait -n "$celld_pid" "${pids[@]}"
 code=$?
 say "a service exited ($code): stopping"
-stop_all
+stop_all || say "its data disk left open (held)"
 exit 1
