@@ -99,6 +99,12 @@ ok "a line half-written when read is counted once, whole, the next time"
 got=$(counted "$work/none.log" "$work/at0")
 [ "$got" = "{}" ] && [ "$(cat "$work/at0")" = 0 ] || fail "no log, no counts: $got"
 ok "a log not there yet: {}"
+# as entry.sh runs them (set -euo pipefail): a log not written yet (the
+# bridge's, in a home with no engine) neither stops the script nor moves
+# its offset
+got=$(bash -c 'set -euo pipefail; . "$1"; log_mark "$2" "$3"; log_since "$2" "$3" > /dev/null; echo went on' _ "$CONSOLE_SH" "$work/never.log" "$work/never-at" 2>&1 || true)
+[ "$got" = "went on" ] && [ "$(cat "$work/never-at" 2>/dev/null)" = 0 ] || fail "a log not written yet, under entry.sh's set -euo pipefail: '$got', offset '$(cat "$work/never-at" 2>/dev/null)'"
+ok "a log not written yet (the bridge's, in a home with no engine) stops nothing under entry.sh's set -euo pipefail; its offset 0"
 # log_mark, as entry.sh starts counting: where the whole lines end, so a
 # line half-written then counts, whole, in the first minute's
 printf '2026-12-11T10:00:09.000000Z  WARN celld::fleet: before the mark event="cell_failed"\n2026-12-11T10:00:10.000000Z  WARN celld::fleet: written as the mark is' > "$work/marked.log"

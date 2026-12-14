@@ -46,6 +46,10 @@ say() { echo "home: $*" >&3; }
 log_since() {
     local at size
     at=$(cat "$2" 2>/dev/null || echo 0)
+    # a log not written yet (the bridge's, in a home with no engine) holds
+    # nothing: its offset kept, and nothing fails under entry.sh's
+    # `set -euo pipefail`, where reading it would stop the home
+    [ -e "$1" ] || { echo "$at" > "$2"; return 0; }
     size=$(stat -c %s "$1" 2>/dev/null || echo 0)
     [ "$size" -ge "$at" ] || at=0
     tail -c +"$(( at + 1 ))" "$1" 2>/dev/null | head -c "$(( size - at ))" | LC_ALL=C awk -v n="$(( size - at ))" -v at="$at" -v off="$2" '
