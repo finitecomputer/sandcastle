@@ -580,6 +580,19 @@ async fn a_start_is_booked_before_it_is_sent() {
     }
     let (_, unsent) = raw(&b.engine, "GET", "/v1/containers/unsent", serde_json::Value::Null).await;
     assert_eq!(unsent["running"].as_bool(), Some(true), "not destroyed as a stray: {unsent}");
+
+    // a booking that can't be written: the start is refused and never sent,
+    // so a placer started again never reads a book that lacks its copy;
+    // written again, it starts
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = celld.start("unwritten", &start_of(PINNED, "basic", &handler), true).await.unwrap_err();
+    std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(refused.status(), Some(503), "{refused}");
+    for engine in [&a.engine, &b.engine] {
+        assert_eq!(raw(engine, "GET", "/v1/containers/unwritten", serde_json::Value::Null).await.0, 404, "never sent");
+    }
+    celld.start("unwritten", &start_of(PINNED, "basic", &handler), true).await.unwrap();
     drop(placer);
     second.shutdown_background();
     let _ = std::fs::remove_dir_all(&dir);
@@ -604,8 +617,9 @@ async fn probed(placer: &Placer, id: &str) {
 //   at once, not refused (503) until machine-2 counts as gone;
 // - invalid: one awake on machine-2 is still machine-2's: its start is
 //   refused (503), nothing of it starts here, and its held wait holds;
-//   so is one whose start, sent as it ran, started it again there after a
-//   probe marked its run before ended;
+//   so is one whose start, sent as it ran, started it again there as that
+//   run ended, answered or not (a probe never marks a run ended while a
+//   start of it is under way);
 // - restart: a placer started again over the book while machine-2 has not
 //   answered it yet starts another asleep computer here, and still refuses
 //   the awake one;
@@ -661,34 +675,61 @@ async fn an_asleep_computer_wakes_elsewhere_while_its_machine_doesnt_answer() {
     }
     probed(&placer, "machine-2").await;
 
-    // a start of the awake one, looked at running, reaches machine-2 only
-    // after it ended there and a probe marked it ended: the run that start
-    // makes is the book's, never left marked ended
-    let holds = wire.holds.load(std::sync::atomic::Ordering::SeqCst);
-    wire.hold.send_replace(Some("/v1/containers/awake/start"));
-    let c = celld.clone();
-    let h = handler.clone();
-    let again = tokio::spawn(async move { c.start("awake", &start_of(PINNED, "basic", &h), true).await });
-    let since = Instant::now();
-    while wire.holds.load(std::sync::atomic::Ordering::SeqCst) == holds {
-        assert!(since.elapsed() < WAIT, "never sent");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // a start of the awake one, looked at running, held on the wire while
+    // its run ends there: probes leave it alone while the start is under
+    // way, and the run the start makes is the book's
+    let held_start = || {
+        let (c, h) = (celld.clone(), handler.clone());
+        let holds = wire.holds.load(std::sync::atomic::Ordering::SeqCst);
+        wire.hold.send_replace(Some("/v1/containers/awake/start"));
+        let start = tokio::spawn(async move { c.start("awake", &start_of(PINNED, "basic", &h), true).await });
+        (start, holds)
+    };
+    let sent = |holds: u32| {
+        let w = &wire;
+        async move {
+            let since = Instant::now();
+            while w.holds.load(std::sync::atomic::Ordering::SeqCst) == holds {
+                assert!(since.elapsed() < WAIT, "never sent");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let (again, holds) = held_start();
+    sent(holds).await;
     celld.signal("awake", 15).await.unwrap();
     let exit = tokio::time::timeout(WAIT, awake).await.expect("its wait ends").unwrap().unwrap();
     assert_eq!(exit.code, Some(0), "{exit:?}");
     probed(&placer, "machine-2").await;
-    assert!(placer.read(|bk| bk.placement("awake").is_some_and(|p| p.ended)), "marked ended while its start is under way");
+    assert!(placer.read(|bk| bk.placement("awake").is_some_and(|p| !p.ended)), "never marked ended while its start is under way");
     wire.hold.send_replace(None);
     tokio::time::timeout(WAIT, again).await.expect("the start ends").unwrap().unwrap();
+    let (_, info) = raw(&b.engine, "GET", "/v1/containers/awake", serde_json::Value::Null).await;
     let placed = placer.read(|bk| bk.placement("awake").cloned()).unwrap();
-    assert!(!placed.ended && placed.engine == "machine-2", "the run it started is the book's: {placed:?}");
+    assert!(!placed.ended && placed.engine == "machine-2" && Some(placed.started_at_ms) == info["startedAtMs"].as_u64(), "the run it started is the book's: {placed:?} {info}");
+    let awake = held("awake");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // again, and this time machine-2 takes the start but its answer is lost:
+    // the wire is cut with the start on it. Its run there is still the
+    // book's, never marked ended
+    let (lost, holds) = held_start();
+    sent(holds).await;
+    celld.signal("awake", 15).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, awake).await.expect("its wait ends").unwrap().unwrap();
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    probed(&placer, "machine-2").await;
+    let (status, _) = raw(&b.engine, "POST", "/v1/containers/awake/start", serde_json::to_value(start_of(PINNED, "basic", &handler)).unwrap()).await;
+    assert!(status < 300, "{status}");
     let awake = held("awake");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // the wire is cut: machine-2 doesn't answer
     wire.cut.send_replace(true);
     until_reach(&celld, "machine-2", "unreachable", WAIT).await;
+    tokio::time::timeout(WAIT, lost).await.expect("the start ends").unwrap().unwrap_err();
+    wire.hold.send_replace(None);
+    assert!(placer.read(|bk| bk.placement("awake").is_some_and(|p| !p.ended && p.engine == "machine-2")), "still machine-2's");
     let cut = Instant::now();
     assert!(celld.inspect("asleep").await.unwrap().is_none(), "asleep: not running anywhere");
     celld.start("asleep", &start_of(PINNED, "basic", &handler), true).await.unwrap();

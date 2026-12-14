@@ -372,10 +372,14 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
                 continue;
             }
         }
-        // placed before it is asked: whatever becomes of the start, and of
-        // the placer, the book knows where a copy may run
-        if let Err(err) = p.write(|bk| bk.place(name, &e.id, spec.handler.clone(), 0)) {
-            return error(503, "exhausted", &format!("sandcastle-placer: {err}"));
+        // placed before it is asked, and written: whatever becomes of the
+        // start, and of the placer, the book knows where a copy may run. A
+        // booking that can't be written is no start: the book read after a
+        // restart would not know that copy
+        match p.write_saved(|bk| bk.place(name, &e.id, spec.handler.clone(), 0)) {
+            (Err(err), _) => return error(503, "exhausted", &format!("sandcastle-placer: {err}")),
+            (Ok(()), Err(err)) => return error(503, "unavailable", &format!("sandcastle-placer: {name} is not started: {err}")),
+            (Ok(()), Ok(())) => {}
         }
         match e.call_whole(Method::POST, &path, body.clone(), Some(START_WAIT)).await {
             Ok((s, b)) if s < 300 => {

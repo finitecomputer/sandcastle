@@ -105,14 +105,18 @@ the only authority on it:
 
 - each container's engine, and the handler its start named for its
   intercepts. A start is written to the book **before** the engine is
-  asked; its placement ends if the engine refuses it, and stands while
+  asked, and a start whose booking can't be written is refused (503),
+  never sent; its placement ends if the engine refuses it, and stands while
   the engine doesn't answer, until it says whether it took the start. So
   no start, answered or not, and no restart of the placer, leaves a copy
   the book doesn't know of, or two;
 - whether each run has **ended**: at each probe, a run the book placed on
   that engine before the engine was asked, and that the engine no longer
-  runs, is marked ended (a computer asleep, its stop's exit). Nothing runs
-  it there again but a start, which places it anew, so no copy of it runs
+  runs, is marked ended (a computer asleep, its stop's exit). The probe
+  holds each such name's lock from before it asks until it marks, and
+  leaves a name a call holds (a start under way) to the next probe, so
+  no start lands between the list and the mark. Nothing runs it there
+  again but a start, which places it anew, so no copy of it runs
   anywhere: its engine stays the one it ran on last, but a start or a
   look at it no longer waits for that engine to answer;
 - the engines whose running containers the book has taken in: on each
@@ -337,9 +341,12 @@ running and starts here at once, the awake one is refused (503); a
 placer started again with that machine still unknown starts the other
 asleep one here and still refuses the awake one; mended, the ended
 copies there stay ended (not strays) and the awake one is kept. Before
-the cut, the awake one's start is held on the wire while it ends there
-and a probe marks it ended; let through, the run it starts is the
-book's, not ended, so the cut still refuses it.
+the cut, the awake one's start is held on the wire while its run ends
+there: probes leave it alone, and the run the start makes is the
+book's; again, with that start's answer lost to the cut, its run there
+is still the book's, so the cut refuses it. The second test also finds
+a start refused (503), and sent nowhere, while the book can't be
+written.
 
 ## Not done
 
