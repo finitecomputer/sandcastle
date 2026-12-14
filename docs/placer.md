@@ -270,8 +270,11 @@ celld holds a `wait` on each container it runs. A restart of the placer
 cuts them; celld then asks whether each container still runs and, when
 it does, waits again, so its computers run on, for up to 10 minutes of
 the placer not answering (celld's `selfhost` line since
-finitecomputer/celld#58). An older celld reads a cut wait as the
-container's end, so restart the placer with that one stopped. celld's
+finitecomputer/celld#58). A start under way is cut too, and celld
+reads it as failed while its VM boots on, so the computer's next start
+is refused (409): restart the placer when no computer is starting. An
+older celld reads a cut wait as the container's end, so restart the
+placer with that one stopped. celld's
 own restart takes the containers back as they are, as it does an
 engine's.
 
