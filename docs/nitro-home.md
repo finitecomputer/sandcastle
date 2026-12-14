@@ -224,8 +224,12 @@ it, and brings a new parent up before its first home:
    graceful, and a start that is not healthy goes back onto the image
    before by itself.
 
-Each step keeps what is unchanged, so a run with nothing new restarts
-nothing. Step 3 takes the operator's AWS session: each deploy pins the
+Steps 1 and 2 keep what is unchanged. Step 3 deploys each home again even
+when nothing changed: its image is built again to the same PCR0 (the
+build is reproducible) and switched to, a graceful restart whose pause
+was 6 to 8 s on preview's parent, its data and certificate kept. So an
+upgrade with nothing new takes about a minute a home. Step 3 takes the
+operator's AWS session: each deploy pins the
 home's KMS key to its new image's PCR0 (`pin-pcr0.sh`), and the command
 asks for the session before it starts when the parent has homes. A home is added with `home-create.sh --parent <dir>` after the
 parent's first upgrade.

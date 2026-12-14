@@ -5,8 +5,9 @@
 #   home-upgrade.sh --parent <dir>
 #
 # The same command brings a new parent up (before its first home-create.sh)
-# and upgrades it after: each step keeps what is unchanged, and a home's
-# data is never touched (a deploy is a graceful restart onto a new image,
+# and upgrades it after: the engine and the image are kept when unchanged,
+# each home is deployed again (the same PCR0 when nothing changed, a
+# graceful restart of a few seconds), and a home's data is never touched (a deploy is a graceful restart onto a new image,
 # its disk and bucket kept, back onto the image before by itself on
 # failure: home-deploy.sh).
 #
