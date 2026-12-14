@@ -98,8 +98,11 @@ echo "$pdir" > "$H/parent-dir"
 install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
 tree=$(get fragment_tree)
 # what the release is made of: the render's conf, the models and their key
-# (by their hashes), and the tree, committed and not
-inputs=$( { cat "$H/home.json"; sha256sum < "$(get models_file)"; sha256sum < "$H/secrets/model-key"; git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain; } | sha256sum | cut -d' ' -f1)
+# (by their hashes), the tree, committed and not, and its build (`cargo
+# xtask build`'s cell/build, by its files' names, sizes and times)
+[ -d "$tree/cell/build" ] || { say "$tree: no build (cargo xtask build there first)"; exit 2; }
+inputs=$( { cat "$H/home.json"; sha256sum < "$(get models_file)"; sha256sum < "$H/secrets/model-key"; git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain;
+    find "$tree/cell/build" -type f -printf '%P %s %T@\n' | sort; } | sha256sum | cut -d' ' -f1)
 if [ "$inputs" != "$(cat "$H/out/inputs.sha256" 2>/dev/null)" ] || [ ! -s "$H/out/release/release-id" ]; then
     ( cd "$tree" && cargo xtask home render --conf "$H/home.json" --secrets "$H/secrets" --out "$H/out" ) > "$H/render.log" 2>&1 || { tail -n 20 "$H/render.log" >&2; say "the render"; exit 1; }
     echo "$inputs" > "$H/out/inputs.sha256"
