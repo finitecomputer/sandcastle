@@ -296,27 +296,33 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
     let mut pending = None;
     if let Some(run) = p.read(|b| b.placement(name).cloned()) {
         let e = p.engine(&run.engine).expect("the book names configured engines");
-        if !e.local() && e.reach() != Reach::Up {
+        let answers = e.local() || e.reach() == Reach::Up;
+        if !answers && run.ended {
+            // it ended there, and nothing runs it again but a start: it
+            // starts where engines answer, from its save
+            last = Some(e.id.clone());
+        } else if !answers {
             return error(
                 503,
                 "unavailable",
                 &format!("sandcastle-placer: {name} runs on {}, which is {}; it counts as gone after {} s without an answer", e.id, e.reach().as_str(), p.config.gone_after_s),
             );
-        }
-        match e.json::<Info>(Method::GET, &format!("/v1/containers/{name}"), None, Some(CALL_WAIT)).await {
-            Ok(info) if info.running => {
-                return match e.call_whole(Method::POST, &path, body, Some(START_WAIT)).await {
-                    Ok((s, b)) => answer(s, b),
-                    Err(Unanswered(err)) => unanswered(e, &err),
+        } else {
+            match e.json::<Info>(Method::GET, &format!("/v1/containers/{name}"), None, Some(CALL_WAIT)).await {
+                Ok(info) if info.running => {
+                    return match e.call_whole(Method::POST, &path, body, Some(START_WAIT)).await {
+                        Ok((s, b)) => answer(s, b),
+                        Err(Unanswered(err)) => unanswered(e, &err),
+                    }
                 }
+                Ok(_) => last = Some(e.id.clone()),
+                Err(err) if err.status() == Some(404) && run.started_at_ms == 0 => pending = Some(e),
+                Err(err) if err.status() == Some(404) => {
+                    p.write(|b| b.forget(name, &e.id));
+                    last = Some(e.id.clone());
+                }
+                Err(err) => return refused(err, e),
             }
-            Ok(_) => last = Some(e.id.clone()),
-            Err(err) if err.status() == Some(404) && run.started_at_ms == 0 => pending = Some(e),
-            Err(err) if err.status() == Some(404) => {
-                p.write(|b| b.forget(name, &e.id));
-                last = Some(e.id.clone());
-            }
-            Err(err) => return refused(err, e),
         }
     }
     let engines: Vec<&Engine> = if let Some(e) = pending {

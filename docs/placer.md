@@ -109,6 +109,12 @@ the only authority on it:
   the engine doesn't answer, until it says whether it took the start. So
   no start, answered or not, and no restart of the placer, leaves a copy
   the book doesn't know of, or two;
+- whether each run has **ended**: at each probe, a run the book placed on
+  that engine before the engine was asked, and that the engine no longer
+  runs, is marked ended (a computer asleep, its stop's exit). Nothing runs
+  it there again but a start, which places it anew, so no copy of it runs
+  anywhere: its engine stays the one it ran on last, but a start or a
+  look at it no longer waits for that engine to answer;
 - the engines whose running containers the book has taken in: on each
   engine's first answer, a running container the book places nowhere
   (one from before the placer) is placed there. A placer installed in
@@ -128,10 +134,14 @@ its lock, so a start or destroy of the same name never crosses it).
 The placer probes each engine's health every 5 s (a quarter of
 `gone_after`, when that is less):
 
-- **Unreachable:** a probe went unanswered. Its containers are still its
-  own. A held `wait` on one is asked again when its connection is cut,
-  and the connection to a node is kept alive with TCP keepalives, so a
-  machine's restart is seen within about 25 s.
+- **Unreachable:** a probe went unanswered. Its running containers are
+  still its own: a start of one is refused (503), and a held `wait` on
+  one is asked again when its connection is cut (the connection to a
+  node is kept alive with TCP keepalives, so a machine's restart is seen
+  within about 25 s). One that had ended there is no one's: it reads as
+  not running, and its start goes to a machine that answers, at once.
+  A machine the placer has not heard from since it started (unknown) is
+  the same.
 - **Gone:** another machine unanswered for `gone_after` (120 s by
   default). Every placement there ends, and each held `wait` ends as a
   crash (`signal: 9`, "went away"). The platform then starts the
@@ -141,10 +151,10 @@ The placer probes each engine's health every 5 s (a quarter of
 
 This machine's engine is never gone: the placer runs beside it.
 
-`gone_after` trades a person's wait for a blip's cost. A computer on a
-machine that went away waits up to `gone_after` before it starts
-elsewhere; a shorter one makes a network's blip restart computers that
-were fine. A machine cut off from the placer keeps its VMs running after
+`gone_after` trades a person's wait for a blip's cost. A computer running
+on a machine that went away waits up to `gone_after` before it starts
+elsewhere (one asleep there doesn't wait: it ended); a shorter one makes
+a network's blip restart computers that were fine. A machine cut off from the placer keeps its VMs running after
 their placements end, until it answers and they are destroyed as strays.
 Their intercepts (their saves among them) are refused from the moment
 their placements end, so the copy started elsewhere is the only one
@@ -159,7 +169,8 @@ came, but:
 |---|---|
 | `GET /v1/health` | the sum of the engines that answer, and `placer.engines`: each one's `id`, `reach` (`up`, `unreachable`, `gone`, `unknown`), memory, VMs, and the containers placed there. Refused while this machine's engine doesn't answer, as that engine's would be |
 | `GET /v1/containers` | every answering engine's, but its strays |
-| `POST …/start` | Placement, above |
+| `POST …/start` | Placement, above. Of a run ended on a machine that doesn't answer: placed anew where engines answer |
+| `GET …/{name}` and the container's other calls | to its engine; of a run ended on a machine that doesn't answer: not found (404), as that engine would answer |
 | `GET …/wait` | on another machine: held through a cut connection (or a node whose engine doesn't answer), and ended when the book no longer places that run there: a crash once its machine is gone. It never follows a later run of the same name. An engine that no longer knows it (it restarted) ends it as a crash |
 | `POST …/destroy` | on another machine that doesn't answer: its placement ends (the copy there is a stray), answered as destroyed |
 | `POST …/exec` | on another machine: over its node's WebSocket, bridged to the engine's framed stream. The platform's side shut ends stdin there, and the output still comes, as on this machine |
@@ -251,10 +262,12 @@ RestartSec=1
 WantedBy=multi-user.target
 ```
 
-Restart it with celld stopped: celld holds a `wait` on each container
-it runs, and a wait cut by the placer's restart reads to celld as the
-container's end. celld's own restart takes the containers back as they
-are, as it does an engine's.
+celld holds a `wait` on each container it runs. A restart of the placer
+cuts them; celld then asks whether each container still runs and, when
+it does, waits again, so its computers run on (celld's `selfhost` line
+from FIN-1242's fix; an older celld reads a cut wait as the container's
+end, so restart the placer with that one stopped). celld's own restart
+takes the containers back as they are, as it does an engine's.
 
 ## Another machine
 
@@ -315,7 +328,13 @@ over a book that places a computer on a machine that doesn't answer
 refuses to start it elsewhere (503); once that machine answers its
 strays are destroyed, what the book places there is kept, and a start
 placed there that never arrived is sent there alone (the copy that
-landed first is kept, and its next probe keeps it).
+landed first is kept, and its next probe keeps it). A third (2026-12-14)
+puts three computers on the other machine, two of them asleep (their
+waits told their own exits), and cuts the wire: one asleep reads as not
+running and starts here at once, the awake one is refused (503); a
+placer started again with that machine still unknown starts the other
+asleep one here and still refuses the awake one; mended, the ended
+copies there stay ended (not strays) and the awake one is kept.
 
 ## Not done
 

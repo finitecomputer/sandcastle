@@ -3,7 +3,10 @@
 //!
 //! - each container's engine (`placed`), and the platform's handler for
 //!   its intercepts. A start writes it before the engine is asked, so no
-//!   start, answered or not, leaves a copy the book doesn't know of;
+//!   start, answered or not, leaves a copy the book doesn't know of. A
+//!   run its engine no longer runs is marked ended (`end`): no copy of it
+//!   runs anywhere, so it may start elsewhere while that engine doesn't
+//!   answer;
 //! - the engines whose running containers it has taken in (`adopted`), on
 //!   each one's first answer. From then on, a copy running on an engine
 //!   that the book doesn't place there is a stray (`counts_on`): never
@@ -48,6 +51,13 @@ pub struct Placement {
     /// is unanswered. With the engine, which run this is: a held `wait`
     /// ends when it changes.
     pub started_at_ms: u64,
+    /// This run has ended: its engine's list, asked after the book placed
+    /// it there, no longer runs it (`end`). Nothing starts it there again
+    /// but a start, which places it anew, so no copy of it runs anywhere:
+    /// it may start on another engine while this one doesn't answer. The
+    /// engine stays the one it ran on last.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -160,8 +170,29 @@ impl Book {
             self.handler = Some(h.clone());
         }
         let handler = handler.or_else(|| self.placed.get(name).filter(|p| p.engine == engine).and_then(|p| p.handler.clone()));
-        self.placed.insert(name.to_string(), Placement { engine: engine.to_string(), handler, started_at_ms });
+        self.placed.insert(name.to_string(), Placement { engine: engine.to_string(), handler, started_at_ms, ended: false });
         Ok(())
+    }
+
+    /// The runs the book places on `engine` that its engine started and
+    /// that have not ended, as (name, `started_at_ms`): what a probe sets
+    /// against the engine's list (`end`). A start not yet answered (0) is
+    /// not among them: only its engine can say whether it took it.
+    pub fn live_on(&self, engine: &str) -> Vec<(String, u64)> {
+        self.placed.iter().filter(|(_, p)| p.engine == engine && p.started_at_ms != 0 && !p.ended).map(|(n, p)| (n.clone(), p.started_at_ms)).collect()
+    }
+
+    /// `name`'s run that started at `started_at_ms` on `engine` has ended:
+    /// marked so, if the book still places that run there (a start since
+    /// placed another). Whether it was marked.
+    pub fn end(&mut self, name: &str, engine: &str, started_at_ms: u64) -> bool {
+        match self.placed.get_mut(name) {
+            Some(p) if p.engine == engine && p.started_at_ms == started_at_ms && started_at_ms != 0 && !p.ended => {
+                p.ended = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `name`'s placement on `engine` ends: destroyed there, gone from it,
@@ -225,8 +256,10 @@ impl Book {
         }
     }
 
+    /// The containers placed on `engine` that may run there: all but the
+    /// ended.
     pub fn count_on(&self, engine: &str) -> usize {
-        self.placed.values().filter(|p| p.engine == engine).count()
+        self.placed.values().filter(|p| p.engine == engine && !p.ended).count()
     }
 }
 
@@ -344,6 +377,33 @@ mod tests {
         assert_eq!((b.snapshot_engine("s-new"), b.snapshot_engine("s-old"), b.snapshot_engine("s-b")), (Some("a"), None, Some("b")));
     }
 
+    // Goal: a run is marked ended only as the book still places it: on its
+    // engine, the run that started then. A start since (unanswered, or
+    // answered as another run) is never marked; a start anew clears the
+    // mark. Replayed, marking changes nothing. An ended run is no longer
+    // counted on its engine, and stays its last.
+    #[test]
+    fn ends_only_the_run_it_places() {
+        let mut b = Book::default();
+        b.place("x", "a", Some("unix:/h".into()), 7).unwrap();
+        b.place("pending", "a", None, 0).unwrap();
+        b.place("y", "b", None, 9).unwrap();
+        assert_eq!(b.live_on("a"), [("x".to_string(), 7)], "a start unanswered is not live");
+        assert!(!b.end("x", "b", 7), "not on that engine");
+        assert!(!b.end("x", "a", 8), "not that run");
+        assert!(!b.end("pending", "a", 0), "an unanswered start is never ended");
+        assert_eq!(b.count_on("a"), 2);
+        assert!(b.end("x", "a", 7));
+        assert!(!b.end("x", "a", 7), "replayed: no change");
+        let p = b.placement("x").unwrap();
+        assert_eq!((p.engine.as_str(), p.ended, p.handler.as_deref()), ("a", true, Some("unix:/h")), "its last engine, ended");
+        assert!(b.live_on("a").is_empty());
+        assert_eq!(b.count_on("a"), 1, "the ended one no longer counts");
+        b.place("x", "b", None, 0).unwrap();
+        assert!(!b.placement("x").unwrap().ended, "a start places it anew");
+        assert!(!b.end("x", "b", 0));
+    }
+
     // Goal: the book survives a restart whole; one of another version, or
     // one that doesn't read, is refused; a machine taken out of the
     // configuration takes its placements with it; none yet is empty.
@@ -357,10 +417,14 @@ mod tests {
         let mut b = Book::default();
         b.place("x", "a", Some("unix:/h".into()), 1).unwrap();
         b.place("y", "b", None, 0).unwrap();
+        b.place("z", "a", None, 3).unwrap();
+        b.end("z", "a", 3);
         b.adopt("a", &[]);
         b.adopt("b", &[]);
         b.note_snapshot("s", "b");
         b.save(&dir).unwrap();
+        let written = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        assert_eq!(written.matches("\"ended\"").count(), 1, "written only where it is true: {written}");
         assert_eq!(Book::load(&dir, &ids).unwrap(), (b.clone(), vec![]));
         let (only_a, dropped) = Book::load(&dir, &known(&["a"])).unwrap();
         assert_eq!((only_a.engine_of("x"), only_a.engine_of("y"), only_a.snapshot_engine("s")), (Some("a"), None, None));
