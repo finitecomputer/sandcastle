@@ -33,8 +33,9 @@
 # Made for the home, each only when missing (so a run that stopped is run
 # again to finish), in $NITRO_HOMES/<name> (default ~/.cache/nitro-real/homes):
 #
-#  1. its place on the parent: the first number n no home there holds, and
-#     from it a CID, a tap and a /24;
+#  1. its place on the parent: the first number n no home there holds (any
+#     operator directory's home on the same ssh host), and from it a CID, a
+#     tap and a /24;
 #  2. its KMS key (tagged), which admins may seal with and never open, and
 #     which the parent's role opens only for the home's own image (until
 #     its first deploy pins one, no image);
@@ -115,10 +116,16 @@ if [ ! -s "$H/alloc.json" ]; then
 import glob, json, os, sys
 homes, name, conf = sys.argv[1:4]
 p = json.load(open(conf))
+# every home on the same parent host, whichever operator directory names it
+def host(d):
+    try:
+        return json.load(open(os.path.join(d, "homes.json")))["ssh"][1]
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
 taken = set()
 for a in glob.glob(f"{homes}/*/alloc.json"):
     o = json.load(open(a))
-    if o["parent"] == os.path.dirname(conf):
+    if o["parent"] == os.path.dirname(conf) or host(o["parent"]) == p["ssh"][1]:
         taken.add(o["n"])
 n = next(i for i in range(1, 255) if i not in taken)
 net = f"{p['subnet']}.{n}"
