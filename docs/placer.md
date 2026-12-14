@@ -264,10 +264,12 @@ WantedBy=multi-user.target
 
 celld holds a `wait` on each container it runs. A restart of the placer
 cuts them; celld then asks whether each container still runs and, when
-it does, waits again, so its computers run on (celld's `selfhost` line
-from FIN-1242's fix; an older celld reads a cut wait as the container's
-end, so restart the placer with that one stopped). celld's own restart
-takes the containers back as they are, as it does an engine's.
+it does, waits again, so its computers run on, for up to 10 minutes of
+the placer not answering (celld's `selfhost` line since
+finitecomputer/celld#58). An older celld reads a cut wait as the
+container's end, so restart the placer with that one stopped. celld's
+own restart takes the containers back as they are, as it does an
+engine's.
 
 ## Another machine
 
