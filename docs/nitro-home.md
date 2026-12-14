@@ -225,7 +225,9 @@ it, and brings a new parent up before its first home:
    before by itself.
 
 Each step keeps what is unchanged, so a run with nothing new restarts
-nothing. A home is added with `home-create.sh --parent <dir>` after the
+nothing. Step 3 takes the operator's AWS session: each deploy pins the
+home's KMS key to its new image's PCR0 (`pin-pcr0.sh`), and the command
+asks for the session before it starts when the parent has homes. A home is added with `home-create.sh --parent <dir>` after the
 parent's first upgrade.
 
 **Preview's host.** Preview's private homes run on one always-on parent:

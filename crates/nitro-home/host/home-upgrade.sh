@@ -51,6 +51,13 @@ mkdir -p "$HOME/.cache/nitro-real/locks"
 exec 8> "$HOME/.cache/nitro-real/locks/$host.upgrade.lock"
 flock -n 8 || { say "another upgrade of $host runs"; exit 1; }
 t0=$(date +%s)
+# each home's deploy pins its KMS key to the new image's PCR0
+# (pin-pcr0.sh), which takes the operator's AWS session: asked for before
+# the engine and the image take minutes, when a home is to be deployed
+mine=$(for h in "$homes"/*/; do [ -e "$h/created" ] && [ "$(cat "$h/parent-dir" 2>/dev/null)" = "$pdir" ] && echo "$h"; done | wc -l)
+if [ "$mine" -gt 0 ]; then
+    aws sts get-caller-identity --query Account --output text > /dev/null || { say "no AWS session (aws login): each home's deploy pins its KMS key"; exit 1; }
+fi
 engine=$(python3 -I -c 'import json,sys; print("bridge" if "HOME_ENGINE=bridge" in json.load(open(sys.argv[1]))["env"] else "none")' "$P")
 
 if [ "$engine" = bridge ]; then
