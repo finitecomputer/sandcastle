@@ -130,14 +130,22 @@ impl Placer {
     /// Changes the book, and writes it. A book that can't be written stays
     /// right in memory; the next change writes it again.
     pub fn write<R>(&self, f: impl FnOnce(&mut Book) -> R) -> R {
+        self.write_saved(f).0
+    }
+
+    /// Changes the book, writes it, and says whether it was written: a
+    /// start is sent only on a booking written (`api::start`), so a placer
+    /// started again never reads a book that lacks a copy it sent.
+    pub fn write_saved<R>(&self, f: impl FnOnce(&mut Book) -> R) -> (R, Result<(), String>) {
         let mut b = self.book.lock().expect("never poisoned");
         let r = f(&mut b);
-        if let Err(e) = b.save(&self.config.state_dir) {
-            eprintln!("sandcastle-placer: writing the book to {}: {e}", self.config.state_dir.display());
-        }
+        let saved = b.save(&self.config.state_dir).map_err(|e| format!("writing the book to {}: {e}", self.config.state_dir.display()));
         drop(b);
+        if let Err(e) = &saved {
+            eprintln!("sandcastle-placer: {e}");
+        }
         self.changes.send_replace(());
-        r
+        (r, saved)
     }
 
     /// `name`'s lock, waited for. The guard exists before the wait, so a
@@ -157,14 +165,20 @@ impl Placer {
         Some(g)
     }
 
-    /// The engine `name` runs on: the book's. A name the book places
-    /// nowhere is found only as an end an answering engine keeps (a
-    /// container that ended before the placer, or was destroyed), for its
-    /// `wait` and `inspect`; a running copy the book doesn't place is a
-    /// stray, and never found. Reads the book; never writes it.
+    /// The engine `name` runs on: the book's. A run the book marks ended
+    /// runs nowhere: it is found on its engine only while that engine
+    /// answers, which keeps its end. A name the book places nowhere is
+    /// found only as an end an answering engine keeps (a container that
+    /// ended before the placer, or was destroyed), for its `wait` and
+    /// `inspect`; a running copy the book doesn't place is a stray, and
+    /// never found. Reads the book; never writes it.
     pub async fn locate(&self, name: &str) -> Option<&Engine> {
-        if let Some(id) = self.read(|b| b.engine_of(name).map(str::to_string)) {
-            return self.engine(&id);
+        if let Some(p) = self.read(|b| b.placement(name).cloned()) {
+            let e = self.engine(&p.engine)?;
+            if p.ended && !e.local() && e.reach() != Reach::Up {
+                return None;
+            }
+            return Some(e);
         }
         for e in self.engines.iter().filter(|e| e.local() || e.reach() == Reach::Up) {
             let info: Result<sandcastle_engine::Info, CallError> = e.json(Method::GET, &format!("/v1/containers/{name}"), None, Some(watch::PROBE_WAIT)).await;
@@ -178,14 +192,31 @@ impl Placer {
     }
 
     /// Sets what `e` runs against the book: on its first answer, takes in
-    /// what runs there; then destroys its strays, each under its name's
-    /// lock, looked at again under it (a call that holds the lock is
-    /// changing that name; the next probe looks again). When it answers
-    /// again (`returning`), its snapshots are the ones it lists.
+    /// what runs there; marks ended each run the book placed there before
+    /// the engine was asked that it no longer runs; then destroys its
+    /// strays, each under its name's lock, looked at again under it (a call
+    /// that holds the lock is changing that name; the next probe looks
+    /// again). When it answers again (`returning`), its snapshots are the
+    /// ones it lists.
     pub async fn reconcile(self: &Arc<Self>, e: &Engine, returning: bool) -> Result<(), String> {
+        // its live runs, read before the engine is asked, each held under
+        // its name's lock until it is marked: one a call is changing (a
+        // start under way holds the lock) is left to the next probe, and no
+        // start of the rest is sent between the list and the mark. So a run
+        // the list doesn't hold has ended, whatever became of a start's
+        // answer
+        let live: Vec<(String, u64, NameGuard)> = self.read(|b| b.live_on(&e.id)).into_iter().filter_map(|(n, at)| self.try_lock_name(&n).map(|g| (n, at, g))).collect();
         let listed: Vec<sandcastle_engine::Info> = e.json(Method::GET, "/v1/containers", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its containers: {err}"))?;
         let listed: Vec<(String, u64)> = listed.into_iter().filter(|i| i.running).map(|i| (i.name, i.started_at_ms)).collect();
         let running: Vec<String> = listed.iter().map(|(n, _)| n.clone()).collect();
+        let gone: Vec<(String, u64)> = live.iter().filter(|(n, _, _)| !running.contains(n)).map(|(n, at, _)| (n.clone(), *at)).collect();
+        if !gone.is_empty() {
+            let ended: Vec<String> = self.write(|b| gone.into_iter().filter(|(n, at)| b.end(n, &e.id, *at)).map(|(n, _)| n).collect());
+            if !ended.is_empty() {
+                eprintln!("sandcastle-placer: {}: ended there: {}", e.id, ended.join(", "));
+            }
+        }
+        drop(live);
         if returning {
             let snapshots: Vec<sandcastle_engine::Snapshot> = e.json(Method::GET, "/v1/snapshots", None, Some(watch::CALL_WAIT)).await.map_err(|err| format!("listing its snapshots: {err}"))?;
             let ids: Vec<String> = snapshots.into_iter().map(|s| s.id).collect();

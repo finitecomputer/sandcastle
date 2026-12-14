@@ -296,27 +296,43 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
     let mut pending = None;
     if let Some(run) = p.read(|b| b.placement(name).cloned()) {
         let e = p.engine(&run.engine).expect("the book names configured engines");
-        if !e.local() && e.reach() != Reach::Up {
+        let answers = e.local() || e.reach() == Reach::Up;
+        if !answers && run.ended {
+            // it ended there, and nothing runs it again but a start: it
+            // starts where engines answer, from its save
+            last = Some(e.id.clone());
+        } else if !answers {
             return error(
                 503,
                 "unavailable",
                 &format!("sandcastle-placer: {name} runs on {}, which is {}; it counts as gone after {} s without an answer", e.id, e.reach().as_str(), p.config.gone_after_s),
             );
-        }
-        match e.json::<Info>(Method::GET, &format!("/v1/containers/{name}"), None, Some(CALL_WAIT)).await {
-            Ok(info) if info.running => {
-                return match e.call_whole(Method::POST, &path, body, Some(START_WAIT)).await {
-                    Ok((s, b)) => answer(s, b),
-                    Err(Unanswered(err)) => unanswered(e, &err),
+        } else {
+            match e.json::<Info>(Method::GET, &format!("/v1/containers/{name}"), None, Some(CALL_WAIT)).await {
+                Ok(info) if info.running => {
+                    return match e.call_whole(Method::POST, &path, body, Some(START_WAIT)).await {
+                        Ok((s, b)) => {
+                            // a run it started (the one looked at ended
+                            // meanwhile) is the book's: placed as the run
+                            // its engine says, so no mark of the run
+                            // before stays on it
+                            let started = if s < 300 { serde_json::from_slice::<Info>(&b).map(|i| i.started_at_ms).unwrap_or(0) } else { 0 };
+                            if started != 0 {
+                                p.write(|bk| bk.engine_of(name) == Some(e.id.as_str()) && bk.place(name, &e.id, spec.handler.clone(), started).is_ok());
+                            }
+                            answer(s, b)
+                        }
+                        Err(Unanswered(err)) => unanswered(e, &err),
+                    }
                 }
+                Ok(_) => last = Some(e.id.clone()),
+                Err(err) if err.status() == Some(404) && run.started_at_ms == 0 => pending = Some(e),
+                Err(err) if err.status() == Some(404) => {
+                    p.write(|b| b.forget(name, &e.id));
+                    last = Some(e.id.clone());
+                }
+                Err(err) => return refused(err, e),
             }
-            Ok(_) => last = Some(e.id.clone()),
-            Err(err) if err.status() == Some(404) && run.started_at_ms == 0 => pending = Some(e),
-            Err(err) if err.status() == Some(404) => {
-                p.write(|b| b.forget(name, &e.id));
-                last = Some(e.id.clone());
-            }
-            Err(err) => return refused(err, e),
         }
     }
     let engines: Vec<&Engine> = if let Some(e) = pending {
@@ -356,10 +372,14 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
                 continue;
             }
         }
-        // placed before it is asked: whatever becomes of the start, and of
-        // the placer, the book knows where a copy may run
-        if let Err(err) = p.write(|bk| bk.place(name, &e.id, spec.handler.clone(), 0)) {
-            return error(503, "exhausted", &format!("sandcastle-placer: {err}"));
+        // placed before it is asked, and written: whatever becomes of the
+        // start, and of the placer, the book knows where a copy may run. A
+        // booking that can't be written is no start: the book read after a
+        // restart would not know that copy
+        match p.write_saved(|bk| bk.place(name, &e.id, spec.handler.clone(), 0)) {
+            (Err(err), _) => return error(503, "exhausted", &format!("sandcastle-placer: {err}")),
+            (Ok(()), Err(err)) => return error(503, "unavailable", &format!("sandcastle-placer: {name} is not started: {err}")),
+            (Ok(()), Ok(())) => {}
         }
         match e.call_whole(Method::POST, &path, body.clone(), Some(START_WAIT)).await {
             Ok((s, b)) if s < 300 => {
