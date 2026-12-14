@@ -218,9 +218,14 @@ it, and brings a new parent up before its first home:
    `<dir>/measured.json` by the hash of the engine's installed files, and
    none is taken on the engine's word. `<dir>/computers.json` then names
    the image and the PCR0s every home pins: this one and the two before,
-   each verified under the engine installed now (measured again after an
-   engine change, dropped once the engine no longer holds it), so a
-   computer of the image before still starts.
+   each verified under the engine installed now, so a computer of the
+   image before still starts. Each is measured again after an engine
+   change, or when the engine claims another PCR0 for it (an image loaded
+   again gets a new verity salt). It is dropped once the engine answers
+   that it doesn't hold it. Any other answer, or none, stops the upgrade
+   before a home is touched. So does a pin with no image key (a
+   `computers.json` from before keys were kept), unless it is this
+   image's PCR0: its operator gives it a key or takes it out.
 3. **Each home** of the parent, one at a time: its confs and release
    written again (`home-confs.sh`: rendered again when the render's conf,
    the models or their key, or the fragment tree changed), then its deploy
