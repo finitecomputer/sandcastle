@@ -108,13 +108,27 @@ if [ "$engine" = bridge ]; then
     # firmware, so each one pinned is one this machine verified (its NSM
     # document, down to AWS's root) under the engine installed now: kept in
     # <dir>/measured.json by the engine's files' hash, never the engine's
-    # own word. The images pinned before are measured again under a new
-    # engine, and one the engine no longer holds is pinned no more.
+    # own word. A record holds while the engine still claims that PCR0 for
+    # the image (one loaded again has a new verity salt, so a new PCR0, and
+    # is measured again), and under a new engine each is measured again.
+    # An image the engine answers 404 for is pinned no more; any other
+    # answer, or none, stops the upgrade with nothing written.
     eid=$(ssh $S "$host" "set -o pipefail; sha256sum /opt/sandcastle/bin/* /opt/sandcastle/lib/* /etc/sandcastle/engine.json | sha256sum | cut -d' ' -f1")
     [[ "$eid" =~ ^[0-9a-f]{64}$ ]] || { say "the engine's files: $eid"; exit 1; }
     M=$pdir/measured.json
     [ -s "$M" ] || echo '{}' > "$M"
     verified() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], {}).get(sys.argv[3], ""))' "$M" "$eid" "$1"; }
+    held() { # <key>: the PCR0 the engine claims for it ("-" if none said), empty if it holds no such image
+        local out code
+        out=$(ssh $S "$host" "$E -w '\n%{http_code}' http://engine/v1/images/celld-image%3A$1") \
+            || { say "the engine, asked for celld-image:${1:0:12}…: no answer"; return 1; }
+        code=${out##*$'\n'}
+        case "$code" in
+            200) python3 -I -c 'import json,sys; print(json.loads(sys.stdin.read()).get("pcr0") or "-")' <<< "${out%$'\n'*}" ;;
+            404) echo ;;
+            *) say "the engine, asked for celld-image:${1:0:12}…: $code"; return 1 ;;
+        esac
+    }
     measure() { # <key>: its PCR0, verified here, then recorded in $M
         local k=$1 nonce work got claimed
         nonce=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
@@ -138,28 +152,44 @@ open(m + ".new", "w").write(json.dumps(d, indent=1) + "\n")
 os.replace(m + ".new", m)' "$M" "$eid" "$k" "$got" || { say "$M"; return 1; }
         echo "$got"
     }
+    claim=$(held "$key")
+    [ -n "$claim" ] || { say "celld-image:${key:0:12}…: the engine holds it no more"; exit 1; }
     pcr0=$(verified "$key")
-    if [ -z "$pcr0" ]; then
+    if [ "$pcr0" != "$claim" ]; then
         say "   measuring it"
         pcr0=$(measure "$key")
     fi
     # the images pinned before (their keys), each verified under this
-    # engine, or dropped: three pins at most, this image's first
+    # engine, or dropped once the engine holds it no more: three pins at
+    # most, this image's first. A pin with no key (a file from before keys
+    # were kept) can't be measured again: unless it is this image's PCR0,
+    # it stops the upgrade, for its operator to give it a key or drop it.
     before=()
     if [ -s "$K" ]; then
-        mapfile -t before < <(python3 -I -c 'import json,sys; [print(p["key"]) for p in json.load(open(sys.argv[1]))["pins"] if p.get("key")]' "$K")
+        mapfile -t before < <(python3 -I -c 'import json,sys; [print(p.get("key") or "-", p["pcr0"]) for p in json.load(open(sys.argv[1]))["pins"]]' "$K")
     fi
     pins=$(mktemp)
     echo "$key $pcr0" > "$pins"
-    for bkey in "${before[@]}"; do
+    for b in "${before[@]}"; do
+        bkey=${b% *} bpcr0=${b#* }
+        if [ "$bkey" = - ]; then
+            [ "$bpcr0" = "$pcr0" ] && continue
+            rm -f "$pins"
+            say "$K pins PCR0 ${bpcr0:0:16}… with no image key: add its \"key\" (its celld-image tag), or take that pin out, then run this again"
+            exit 1
+        fi
+    done
+    for b in "${before[@]}"; do
         [ "$(wc -l < "$pins")" -lt 3 ] || break
-        if grep -q "^$bkey " "$pins"; then continue; fi
+        bkey=${b% *}
+        if [ "$bkey" = - ] || grep -q "^$bkey " "$pins"; then continue; fi
+        bclaim=$(held "$bkey")
+        if [ -z "$bclaim" ]; then
+            say "   celld-image:${bkey:0:12}…: no longer in the engine, pinned no more"
+            continue
+        fi
         bp=$(verified "$bkey")
-        if [ -z "$bp" ]; then
-            if [ "$(ssh $S "$host" "$E -o /dev/null -w '%{http_code}' http://engine/v1/images/celld-image%3A$bkey")" != 200 ]; then
-                say "   celld-image:${bkey:0:12}…: no longer in the engine, pinned no more"
-                continue
-            fi
+        if [ "$bp" != "$bclaim" ]; then
             say "   celld-image:${bkey:0:12}…: measured again under this engine"
             bp=$(measure "$bkey")
         fi

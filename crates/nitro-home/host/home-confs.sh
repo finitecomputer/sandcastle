@@ -98,8 +98,11 @@ PY
 else
     [ -e "$H/pins" ] || echo "# the computer images this home starts (none yet)" > "$H/pins"
 fi
-python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["ssh"])' "$P" > "$H/parent"
-echo "$pdir" > "$H/parent-dir"
+# each by a rename, so a deploy reading them (before its lock) sees all of one
+python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["ssh"])' "$P" > "$H/parent.new"
+mv "$H/parent.new" "$H/parent"
+echo "$pdir" > "$H/parent-dir.new"
+mv "$H/parent-dir.new" "$H/parent-dir"
 # the model key, from the parent's files each time, so a new key is one
 # upgrade (it goes into the sealed bundle, never printed)
 install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
