@@ -47,7 +47,9 @@ MACROFICHE_SHA=b4b4cd7dd282a1d843b05d74bdcc9b14281cda9e
 # half of the container engine's vsock bridge, built for the image's
 # glibc): both from the computers' line at the commit the parent's engine
 # runs (nitro/slots-at-boot, on main), so the bridge speaks the engine's
-# attested session and egress. The guest takes no exec there
+# attested session and egress. The bridge is that line's tip with
+# nitro/bridge-sessions-no-intercepts (a home of sessions opens no vsock
+# 5002), which changes nothing but the bridge's home half. The guest takes no exec there
 # (`sandcastle.agent=none`), runs the image's own start
 # (`sandcastle.start=image`), and formats its sealed scratch disk with the
 # static mke2fs beside it (the computers' nitro/guest-mke2fs.sh build,
@@ -57,7 +59,7 @@ GUEST_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
 MKE2FS=${MKE2FS:-/opt/sandcastle/lib/nitro-mke2fs}
 MKE2FS_SHA256=6a7492a974ad2312961a0ce9ed831fcded4593d1570f7277c1c55f11b1db4ea2
 BRIDGE_REPO=https://github.com/finitecomputer/sandcastle
-BRIDGE_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
+BRIDGE_SHA=f77af238035165d973647dde9019871d423fea79
 OPENBAO_VERSION=2.7.2
 # openbao_2.7.2_linux_arm64.tar.gz in the release's checksums.txt, as
 # fragment's crates/devstack/src/openbao_release.rs pins it.
