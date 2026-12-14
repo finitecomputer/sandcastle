@@ -85,10 +85,16 @@ if [ "$engine" = bridge ]; then
             || { ssh $S "$host" "tail -n 20 ~/engine/images/$fsha.log" >&2; say "the image's build"; exit 1; }
         # celld's name for it: the SHA-256 of its layers and config, as
         # `docker image inspect` prints them (celld's deploy.rs)
-        ssh $S "$host" "sudo docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' fragment-hermes:$fsha | tr -d '\n' | sha256sum | cut -d' ' -f1 > ~/engine/images/$fsha.key"
+        # (kept only once whole: an inspect that failed or said nothing
+        # writes no key, so the next run asks again)
+        ssh $S "$host" "set -euo pipefail; out=\$(sudo docker image inspect --format '{{json .RootFS.Layers}}{{json .Config}}' fragment-hermes:$fsha); [ -n \"\$out\" ]; \
+            printf '%s\n' \"\$out\" | tr -d '\n' | sha256sum | cut -d' ' -f1 > ~/engine/images/$fsha.key.new; mv ~/engine/images/$fsha.key.new ~/engine/images/$fsha.key" \
+            || { say "the image's key (docker image inspect)"; exit 1; }
     fi
     key=$(ssh $S "$host" "cat ~/engine/images/$fsha.key")
-    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { say "the image's key: $key"; exit 1; }
+    # the SHA-256 of nothing is no image's key
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] && [ "$key" != e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] \
+        || { say "the image's key: $key (remove ~/engine/images/$fsha.key on the parent)"; exit 1; }
     ref_enc="celld-image%3A$key"
     E="curl -sS --unix-socket /var/lib/sandcastle-engine/engine.sock"
     if [ "$(ssh $S "$host" "$E -o /dev/null -w '%{http_code}' http://engine/v1/images/$ref_enc")" != 200 ]; then
@@ -97,30 +103,82 @@ if [ "$engine" = bridge ]; then
             code=\$($E -X POST -H 'Content-Type: application/x-tar' -T \$t 'http://engine/v1/images/load?reference=$ref_enc' -o ~/engine/images/$fsha.load.json -w '%{http_code}'); \
             case \"\$code\" in 2??) ;; *) false ;; esac || { echo \"load: \$code \$(head -c 400 ~/engine/images/$fsha.load.json)\" >&2; exit 1; }"
     fi
-    pcr0=$(ssh $S "$host" "$E http://engine/v1/images/$ref_enc" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("pcr0") or "")')
-    if [ -z "$pcr0" ]; then
-        say "   measuring it"
+    # A PCR0 is the image measured with the engine's guest, kernel and
+    # firmware, so each one pinned is one this machine verified (its NSM
+    # document, down to AWS's root) under the engine installed now: kept in
+    # <dir>/measured.json by the engine's files' hash, never the engine's
+    # own word. The images pinned before are measured again under a new
+    # engine, and one the engine no longer holds is pinned no more.
+    eid=$(ssh $S "$host" "set -o pipefail; sha256sum /opt/sandcastle/bin/* /opt/sandcastle/lib/* /etc/sandcastle/engine.json | sha256sum | cut -d' ' -f1")
+    [[ "$eid" =~ ^[0-9a-f]{64}$ ]] || { say "the engine's files: $eid"; exit 1; }
+    M=$pdir/measured.json
+    [ -s "$M" ] || echo '{}' > "$M"
+    verified() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], {}).get(sys.argv[3], ""))' "$M" "$eid" "$1"; }
+    measure() { # <key>: its PCR0, verified here, then recorded in $M
+        local k=$1 nonce work got claimed
         nonce=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
         work=$(mktemp -d)
-        ssh $S "$host" "$E -X POST -H 'Content-Type: application/json' --data-binary '{\"nonce\": \"$nonce\"}' http://engine/v1/images/$ref_enc/measure" > "$work/measure.json"
+        ssh $S "$host" "$E -X POST -H 'Content-Type: application/json' --data-binary '{\"nonce\": \"$nonce\"}' http://engine/v1/images/celld-image%3A$k/measure" > "$work/measure.json" \
+            || { say "the measure of $k"; return 1; }
         python3 -I -c 'import json,sys; sys.stdout.buffer.write(bytes.fromhex(json.load(open(sys.argv[1]))["document"]))' "$work/measure.json" > "$work/doc" \
-            || { say "the measure: $(head -c 400 "$work/measure.json")"; exit 1; }
-        pcr0=$("$SC/target/release/nitro-verify" --document "$work/doc" --nonce "$nonce" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["verified"] is True; print(d["pcrs"]["0"])')
+            || { say "the measure: $(head -c 400 "$work/measure.json")"; return 1; }
+        got=$("$SC/target/release/nitro-verify" --document "$work/doc" --nonce "$nonce" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["verified"] is True; print(d["pcrs"]["0"])') \
+            || { say "the measure's document did not verify"; return 1; }
         claimed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pcr0"])' "$work/measure.json")
-        [ "$pcr0" = "$claimed" ] || { say "the engine said PCR0 $claimed, its document $pcr0"; exit 1; }
+        [ "$got" = "$claimed" ] || { say "the engine said PCR0 $claimed, its document $got"; return 1; }
+        [[ "$got" =~ ^[0-9a-f]{96}$ ]] || { say "the image's PCR0: $got"; return 1; }
         rm -rf "$work"
+        python3 -I -c '
+import json, os, sys
+m, eid, key, pcr0 = sys.argv[1:5]
+d = json.load(open(m))
+d.setdefault(eid, {})[key] = pcr0
+open(m + ".new", "w").write(json.dumps(d, indent=1) + "\n")
+os.replace(m + ".new", m)' "$M" "$eid" "$k" "$got" || { say "$M"; return 1; }
+        echo "$got"
+    }
+    pcr0=$(verified "$key")
+    if [ -z "$pcr0" ]; then
+        say "   measuring it"
+        pcr0=$(measure "$key")
     fi
-    [[ "$pcr0" =~ ^[0-9a-f]{96}$ ]] || { say "the image's PCR0: $pcr0"; exit 1; }
-    python3 -I - "$K" "$image" "$key" "$fsha" "$pcr0" > "$K.new" <<'PY'
+    # the images pinned before (their keys), each verified under this
+    # engine, or dropped: three pins at most, this image's first
+    before=()
+    if [ -s "$K" ]; then
+        mapfile -t before < <(python3 -I -c 'import json,sys; [print(p["key"]) for p in json.load(open(sys.argv[1]))["pins"] if p.get("key")]' "$K")
+    fi
+    pins=$(mktemp)
+    echo "$key $pcr0" > "$pins"
+    for bkey in "${before[@]}"; do
+        [ "$(wc -l < "$pins")" -lt 3 ] || break
+        if grep -q "^$bkey " "$pins"; then continue; fi
+        bp=$(verified "$bkey")
+        if [ -z "$bp" ]; then
+            if [ "$(ssh $S "$host" "$E -o /dev/null -w '%{http_code}' http://engine/v1/images/celld-image%3A$bkey")" != 200 ]; then
+                say "   celld-image:${bkey:0:12}…: no longer in the engine, pinned no more"
+                continue
+            fi
+            say "   celld-image:${bkey:0:12}…: measured again under this engine"
+            bp=$(measure "$bkey")
+        fi
+        echo "$bkey $bp" >> "$pins"
+    done
+    python3 -I - "$K" "$image" "$key" "$fsha" "$eid" "$pins" > "$K.new" <<'PINS'
 import json, os, sys, time
-k, image, key, fsha, pcr0 = sys.argv[1:6]
-before = json.load(open(k))["pins"] if os.path.exists(k) else []
-pin = {"image": f"{image} fragment {fsha[:12]}", "measured": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), "pcr0": pcr0}
-pins = [pin] + [p for p in before if p["pcr0"] != pcr0][:2]
-if before and before[0]["pcr0"] == pcr0:
-    pins[0] = before[0]
-print(json.dumps({"image": image, "images": {image: {"image": f"celld-image:{key}"}}, "pins": pins}, indent=1))
-PY
+k, image, key, fsha, eid, pinsf = sys.argv[1:7]
+before = {p.get("key"): p for p in (json.load(open(k))["pins"] if os.path.exists(k) else [])}
+now = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+pins = []
+for line in open(pinsf).read().splitlines():
+    pkey, pcr0 = line.split(" ")
+    was = before.get(pkey)
+    label = f"{image} fragment {fsha[:12]}" if pkey == key else was["image"]
+    same = was is not None and was.get("pcr0") == pcr0
+    pins.append({"image": label, "key": pkey, "measured": was["measured"] if same else now, "pcr0": pcr0})
+print(json.dumps({"image": image, "images": {image: {"image": f"celld-image:{key}"}}, "engine": eid, "pins": pins}, indent=1))
+PINS
+    rm -f "$pins"
     mv "$K.new" "$K"
     say "   $image: celld-image:$key, PCR0 ${pcr0:0:16}…"
 fi

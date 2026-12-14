@@ -40,6 +40,11 @@ if [ "$engine" = bridge ] && [ ! -s "$K" ]; then
     exit 2
 fi
 host=$name.$(get suffix)
+# under the parent's deploy lock (home-deploy.sh's), so no deploy of this
+# home reads its confs, pins or release while they are written
+mkdir -p "$HOME/.cache/nitro-real/locks"
+exec 9> "$HOME/.cache/nitro-real/locks/$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh"][1])' "$P").lock"
+flock 9 || { say "the parent's lock"; exit 1; }
 python3 -I - "$P" "$host" "$H/alloc.json" "$engine" "$K" > "$H/home.json.new" <<'PY'
 import json, sys
 p, host, a, engine, k = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5]

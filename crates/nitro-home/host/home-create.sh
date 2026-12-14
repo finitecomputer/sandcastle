@@ -112,7 +112,11 @@ aws sts get-caller-identity --query Account --output text > /dev/null || { say "
 account=$(aws sts get-caller-identity --query Account --output text)
 mkdir -p "$H/secrets/aws" "$H/kms" "$H/attest"
 
-# 1. its place on the parent
+# 1. its place on the parent: chosen under a lock per parent host, so two
+# creates at once never take one number, CID or tap
+mkdir -p "$HOME/.cache/nitro-real/locks"
+exec 7> "$HOME/.cache/nitro-real/locks/$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh"][1])' "$P").alloc.lock"
+flock 7 || { say "the parent's place lock"; exit 1; }
 if [ ! -s "$H/alloc.json" ]; then
     python3 -I - "$homes" "$name" "$P" > "$H/alloc.json.new" <<'PY'
 import glob, json, os, sys
@@ -135,6 +139,7 @@ print(json.dumps({"parent": os.path.dirname(conf), "n": n, "cid": p["cid_base"] 
 PY
     mv "$H/alloc.json.new" "$H/alloc.json"
 fi
+exec 7>&-
 alloc() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$H/alloc.json" "$1"; }
 say "place: n=$(alloc n), cid $(alloc cid), tap $(alloc tap)"
 

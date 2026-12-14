@@ -129,7 +129,10 @@ chgrp nitro /dev/nitro_enclaves && chmod 0660 /dev/nitro_enclaves
 install -d -m 0755 /opt/sandcastle/bin /opt/sandcastle/lib /etc/sandcastle
 put() { # <from> <to> <mode>: in place by rename, so a running program keeps its file
     if ! cmp -s "$1" "$2"; then
-        install -m "$3" "$1" "$2.new" && mv -f "$2.new" "$2"
+        # each its own command, so set -e stops at a failed one (a command
+        # before && is exempt, and the restart below would mix versions)
+        install -m "$3" "$1" "$2.new"
+        mv -f "$2.new" "$2"
         echo "parent-engine: $2 changed" >&2
         changed=1
     fi
