@@ -213,8 +213,13 @@ it, and brings a new parent up before its first home:
 2. **The computer image**: built for arm64 on the parent's Docker from the
    fragment tree and ref `homes.json` names (`computers`), loaded into the
    engine under the name celld gives it, measured there, its NSM document
-   verified on the operator's machine. `<dir>/computers.json` then names it
-   and the PCR0s every home pins: this one and the two before, so a
+   verified on the operator's machine. A PCR0 is the image with the
+   engine's guest, kernel and firmware, so the verified ones are kept in
+   `<dir>/measured.json` by the hash of the engine's installed files, and
+   none is taken on the engine's word. `<dir>/computers.json` then names
+   the image and the PCR0s every home pins: this one and the two before,
+   each verified under the engine installed now (measured again after an
+   engine change, dropped once the engine no longer holds it), so a
    computer of the image before still starts.
 3. **Each home** of the parent, one at a time: its confs and release
    written again (`home-confs.sh`: rendered again when the render's conf,

@@ -28,7 +28,8 @@
 #     (`POST /v1/images/<ref>/measure`, its NSM document verified here down
 #     to AWS's root). <dir>/computers.json then names the image a new
 #     computer starts from and the PCR0s the homes pin: this one and the
-#     two before, so a computer of the image before still starts;
+#     two before, each verified here under the engine installed now
+#     (<dir>/measured.json), so a computer of the image before still starts;
 #  3. each home of the parent (home-create.sh's, its parent <dir>): its
 #     confs and release written again (home-confs.sh), then its deploy
 #     (home-deploy.sh --home), one home at a time.
