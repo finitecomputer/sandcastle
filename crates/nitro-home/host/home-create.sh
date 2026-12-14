@@ -26,7 +26,9 @@
 # settings for every home, such as HOME_ENGINE=none), `door` ([<fragment
 # tree>, <git ref>]: the identity door's source, home-deploy.sh --door),
 # `address` (the parent's public address) and `dns` ({zone, token_file}:
-# a token that edits that zone's DNS, home-dns.py).
+# a token that edits that zone's DNS, home-dns.py). A parent whose homes
+# run computers (HOME_ENGINE=bridge) also names `engine` and `computers`,
+# and is brought up by home-upgrade.sh before its first home.
 #
 # Made for the home, each only when missing (so a run that stopped is run
 # again to finish), in $NITRO_HOMES/<name> (default ~/.cache/nitro-real/homes):
@@ -44,7 +46,8 @@
 #     the home's own, is made in the home (docs/nitro-home.md, "Secrets");
 #  4. its render conf, its launcher conf (behind the parent's SNI router:
 #     no port forwarded, the PROXY protocol from the parent's address) and
-#     its release (`cargo xtask home render`);
+#     its release (`cargo xtask home render`): home-confs.sh, which
+#     home-upgrade.sh runs again for each home;
 #  5. its DNS (home-dns.py): its name and its fragments' pointing at the
 #     parent (their CAA is the suffix's, which names the issuer's account
 #     alone: docs/nitro-issuer.md);
@@ -182,43 +185,15 @@ fi
 install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
 say "its buckets' credentials made"
 
-# 4. its confs and release
+# 4. its confs and release (home-confs.sh, which home-upgrade.sh runs
+# again for each home before its deploy)
+"$here/home-confs.sh" "$name" --parent "$pdir"
 host=$name.$(get suffix)
-python3 -I - "$P" "$host" "$(alloc host_addr)" > "$H/home.json" <<'PY'
-import json, sys
-p, host, parent = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
-print(json.dumps({"platform_host": host, "fragment_suffix": host, "models_file": p["models_file"], "default_plan": p["default_plan"],
-                  "operators": p["operators"], "inviter": p["inviter"], "proxy_from": parent, "certificate": "wildcard"}, indent=1))
-PY
-python3 -I - "$P" "$H/alloc.json" "$(cat "$H/kms/key-id")" "$host" "$fleet" "$name" > "$H/launcher.json" <<'PY'
-import json, sys
-p, a = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-key, host, fleet, name = sys.argv[3:7]
-s = p["size"]
-# the paths are home-stage.sh's: the slot's, and the home's own disks and sockets
-print(json.dumps({"dir": "", "vsock_dir": "", "kernel": "", "initrd": "", "image_json": "", "image_config": "", "sealed": "", "data": "", "scratch": "",
-    "kms_key": key, "data_gib": s["data_gib"], "scratch_gib": s["scratch_gib"], "vcpus": s["vcpus"], "memory_mib": s["memory_mib"],
-    "cpu_overcommit": s["cpu_overcommit"], "cid": a["cid"], "tap": a["tap"], "host_addr": a["host_addr"], "guest_addr": a["guest_addr"],
-    "dns": "1.1.1.1", "entrypoint": ["/opt/fragment-home/entry.sh"],
-    "env": [f"HOME_BUCKET=s3://{fleet}/{name}", f"HOME_REGION={p['region']}", f"HOME_PLATFORM={host}", f"HOME_SUFFIX={host}"] + p["env"],
-    "inbound_tcp": []}, indent=1))
-PY
-[ -e "$H/pins" ] || echo "# the computer images this home starts (none yet)" > "$H/pins"
-python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["ssh"])' "$P" > "$H/parent"
-tree=$(get fragment_tree)
-# rendered again only when its conf changed: a render stamps its time
-# (FRAGMENT_DEPLOYED_AT), so a new one is a new image and a new PCR0
-if [ "$(sha256sum < "$H/home.json")" != "$(cat "$H/out/home.json.sha256" 2>/dev/null)" ] || [ ! -s "$H/out/release/release-id" ]; then
-    ( cd "$tree" && cargo xtask home render --conf "$H/home.json" --secrets "$H/secrets" --out "$H/out" ) > "$H/render.log" 2>&1 || { tail -n 20 "$H/render.log" >&2; say "the render"; exit 1; }
-    sha256sum < "$H/home.json" > "$H/out/home.json.sha256"
-    say "its release rendered"
-fi
 
 # 5. its DNS
 "$here/home-dns.py" "$P" point "$host" >&2
 
 # 6. its first deploy (a wildcard home's certificate is answered during it)
-echo "$pdir" > "$H/parent-dir"
 door=$(python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["door"])' "$P")
 NITRO_HOME_DIR=$H "$here/home-deploy.sh" --home "$name" --door $door
 
