@@ -37,9 +37,11 @@
 #     which the parent's role opens only for the home's own image (until
 #     its first deploy pins one, no image);
 #  3. its fleet-bucket credential: an IAM user that reaches <name>/ in the
-#     fleet bucket and nothing else, and its bucket's seal (celld#30): a
-#     new key, and a counter at homes/<name>/bucket in the counter bucket
-#     behind an IAM user of its own;
+#     fleet bucket and nothing else, and its bucket's counter (celld#30) at
+#     homes/<name>/bucket in the counter bucket, behind an IAM user of its
+#     own that reaches homes/<name>/ alone (the home keeps its own key's
+#     wrapped form there too). The bucket's seal key, like every secret of
+#     the home's own, is made in the home (docs/nitro-home.md, "Secrets");
 #  4. its render conf, its launcher conf (behind the parent's SNI router:
 #     no port forwarded, the PROXY protocol from the parent's address) and
 #     its release (`cargo xtask home render`);
@@ -55,7 +57,8 @@
 #     NITRO_ISSUER, default the tree's target/release/nitro-issuer),
 #     answers, and the home serves it within seconds.
 #
-# Secrets go only into the home's directory (owner-only) and its sealed
+# The home's directory (owner-only) holds only what is given from outside:
+# the model key and the two IAM users' keys, which go into its sealed
 # bundle; nothing secret is printed or passed on a command line. Every AWS
 # resource is tagged project=nitro-spike, lane=home, home=<name>.
 set -euo pipefail
@@ -167,19 +170,17 @@ user "nitro-home-$name-counter" "$counter_doc" "$H/secrets/aws/counter-key"
 read -r id secret < "$H/secrets/aws/fleet-key"
 printf '%s' "$id" > "$H/secrets/aws/access-key-id"
 printf '%s' "$secret" > "$H/secrets/aws/secret-access-key"
-if [ ! -s "$H/secrets/bucket-seal.json" ]; then
-    python3 -I - "$H/secrets/aws/counter-key" "$counter" "$name" "$region" > "$H/secrets/bucket-seal.json.new" <<'PY'
-import base64, json, secrets, sys
+if [ ! -s "$H/secrets/bucket-counter.json" ]; then
+    python3 -I - "$H/secrets/aws/counter-key" "$counter" "$name" "$region" > "$H/secrets/bucket-counter.json.new" <<'PY'
+import json, sys
 keyfile, bucket, name, region = sys.argv[1:5]
 kid, ksecret = open(keyfile).read().split()
-print(json.dumps({"key": base64.b64encode(secrets.token_bytes(32)).decode().rstrip("="),
-                  "counter": {"bucket": f"s3://{bucket}", "name": f"homes/{name}/bucket", "region": region,
-                              "access_key_id": kid, "secret_access_key": ksecret}}))
+print(json.dumps({"bucket": f"s3://{bucket}", "name": f"homes/{name}/bucket", "region": region, "access_key_id": kid, "secret_access_key": ksecret}))
 PY
-    mv "$H/secrets/bucket-seal.json.new" "$H/secrets/bucket-seal.json"
+    mv "$H/secrets/bucket-counter.json.new" "$H/secrets/bucket-counter.json"
 fi
 install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
-say "its bucket's credentials and seal made"
+say "its buckets' credentials made"
 
 # 4. its confs and release
 host=$name.$(get suffix)
