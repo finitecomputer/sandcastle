@@ -196,6 +196,67 @@ end; the pause, from the restart to serving, 10.2 to 11.8 s; a rollback
 fragments) unchanged across each. The measuring boot reads PCR0 in 0.9 s,
 the same PCR0 as the image's own boot.
 
+## Upgrades
+
+One command on the operator's machine upgrades a parent and every home on
+it, and brings a new parent up before its first home:
+
+    host/home-upgrade.sh --parent <dir>
+
+1. **The engine** (`parent-engine.sh`, on the parent): sandcastle at the
+   commit the homes' bridge is built from (`home-build.sh`'s `BRIDGE_SHA`),
+   so the engine, its guest and the bridge speak one session; its guest
+   kernel and nft; installed in `/opt/sandcastle` with its config and its
+   two units (sandcastle's docs/nitro.md, "Restarts"). It restarts only
+   when something changed, and the running computers are adopted, never
+   stopped.
+2. **The computer image**: built for arm64 on the parent's Docker from the
+   fragment tree and ref `homes.json` names (`computers`), loaded into the
+   engine under the name celld gives it, measured there, its NSM document
+   verified on the operator's machine. A PCR0 is the image with the
+   engine's guest, kernel and firmware, so the verified ones are kept in
+   `<dir>/measured.json` by the hash of the engine's installed files, and
+   none is taken on the engine's word. `<dir>/computers.json` then names
+   the image and the PCR0s every home pins: this one and the two before,
+   each verified under the engine installed now, so a computer of the
+   image before still starts. Each is measured again after an engine
+   change, or when the engine claims another PCR0 for it (an image loaded
+   again gets a new verity salt). It is dropped once the engine answers
+   that it doesn't hold it. Any other answer, or none, stops the upgrade
+   before a home is touched. So does a pin with no image key (a
+   `computers.json` from before keys were kept), unless it is this
+   image's PCR0: its operator gives it a key or takes it out.
+3. **Each home** of the parent, one at a time: its confs and release
+   written again (`home-confs.sh`: rendered again when the render's conf,
+   the models or their key, or the fragment tree changed), then its deploy
+   (`home-deploy.sh --home`, "Deploys" above). A deploy never touches the
+   home's data: its encrypted disk and its bucket stay, the restart is
+   graceful, and a start that is not healthy goes back onto the image
+   before by itself.
+
+Steps 1 and 2 keep what is unchanged. Step 3 deploys each home again even
+when nothing changed: its image is built again to the same PCR0 (the
+build is reproducible) and switched to, a graceful restart whose pause
+was 6 to 8 s on preview's parent, its data and certificate kept. So an
+upgrade with nothing new takes about a minute a home. Step 3 takes the
+operator's AWS session: each deploy pins the
+home's KMS key to its new image's PCR0 (`pin-pcr0.sh`), and the command
+asks for the session before it starts when the parent has homes. A home is added with `home-create.sh --parent <dir>` after the
+parent's first upgrade.
+
+**Preview's host.** Preview's private homes run on one always-on parent:
+an `m8g.2xlarge` (8 vCPUs, 32 GiB, a 22 GiB sandbox pool) in the Finite
+AWS account's `us-east-2`, tagged `Name=nitro-homes-test`, behind
+`*.homes.finite.house`. Its operator directory is
+`~/.cache/nitro-real/homes-preview` on the operator's machine (`homes.json`,
+`computers.json`; never in a repo), and preview's config lists each home's
+door (fragment's `private_homes`). To upgrade it: update the fragment tree
+`homes.json` names (`fragment_tree`, `door`, `computers.fragment`), run
+`cargo xtask build` there, then `home-upgrade.sh --parent
+~/.cache/nitro-real/homes-preview`. Its sizes: each home 2 vCPUs (shared)
+and 3 GiB; the engine's computers at most 15,872 MiB of the pool, two
+computers of the cell's size (2 vCPUs, 6 GiB) awake at once.
+
 ## Logs and numbers
 
 The parent sees the home's console: sandcastle's guest sends it every line
@@ -547,6 +608,26 @@ say which computer is calling. The
 home's bridge claims a computer at its start against the PCR0s pinned in
 the home's image (`/opt/fragment-home/pins`): a start of any other image
 is refused, and counts as a failed start.
+
+**Several homes' computers on one parent.** A parent whose homes run
+computers says so in its `homes.json` (`HOME_ENGINE=bridge` in `env`), and
+`home-confs.sh` gives each home the rest:
+
+- the launcher runs the bridge's parent half for the home's life
+  (`parent_bridge`: `sandcastle-bridge parent --vsock
+  /run/nitro-home/<name>/vsock/v.sock --engine
+  /var/lib/sandcastle-engine/engine.sock`), so its celld reaches the
+  parent's one engine;
+- the engine sends the home's computers' egress to the home's own socket,
+  `/run/nitro-home/<name>/egress.sock` (the home's bridge names it at each
+  start: `HOME_EGRESS_TO`, `--egress-to`), which the launcher relays into
+  the home's vsock 5003; the engine takes only ends under
+  `/run/nitro-home/` (`nitro.session_egress_allow`). The front door counts
+  a home's running computers by that socket, so a home stays awake while
+  one runs;
+- the render's `computers` (the image a new computer starts from, by the
+  name celld gives it) and the pins come from the parent's
+  `computers.json`, which `home-upgrade.sh` writes.
 
 ## Phase 1's acceptance
 

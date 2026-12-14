@@ -32,7 +32,9 @@
 # Settings, none secret, from the launcher's conf: HOME_BUCKET (s3://…),
 # HOME_REGION, HOME_PLATFORM (the platform's host), HOME_SUFFIX (the
 # fragments'), HOME_ENGINE (none, or bridge: the parent's container
-# engine through sandcastle-bridge), and the home's size: HOME_IDLE_EVICT_S
+# engine through sandcastle-bridge; HOME_EGRESS_TO then names where the
+# engine sends this home's computers' egress, its own socket on a parent of
+# several homes), and the home's size: HOME_IDLE_EVICT_S
 # and HOME_MAX_RESIDENT_CELLS (celld's idle eviction and resident cap).
 #
 # Any service that exits takes the home down (the parent's service starts
@@ -313,7 +315,9 @@ case "$HOME_ENGINE" in
         # session: no --intercepts, which would open vsock 5002 to celld's
         # handler, where the parent could call as any computer (the bridge
         # refuses it with --sessions)
-        /usr/local/bin/sandcastle-bridge home --sessions $STATE/sessions --pins /opt/fragment-home/pins > $LOG/bridge.log 2>&1 3>&- &
+        # (on a parent of several homes, --egress-to names this home's own
+        # socket there, so the engine sends its computers' egress here alone)
+        /usr/local/bin/sandcastle-bridge home --sessions $STATE/sessions --pins /opt/fragment-home/pins ${HOME_EGRESS_TO:+--egress-to "$HOME_EGRESS_TO"} > $LOG/bridge.log 2>&1 3>&- &
         pids+=($!)
         for _ in $(seq 100); do [ -S /run/sandcastle/engine.sock ] && break; sleep 0.05; done
         engine=krun:/run/sandcastle/engine.sock ;;
