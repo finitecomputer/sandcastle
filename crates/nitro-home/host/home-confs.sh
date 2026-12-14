@@ -45,6 +45,8 @@ import json, sys
 p, host, a, engine, k = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5]
 c = {"platform_host": host, "fragment_suffix": host, "models_file": p["models_file"], "default_plan": p["default_plan"],
      "operators": p["operators"], "inviter": p["inviter"], "proxy_from": a["host_addr"], "certificate": "wildcard"}
+if p.get("embedded_by"):
+    c["embedded_by"] = p["embedded_by"]
 if engine == "bridge":
     computers = json.load(open(k))
     c["computers"] = {"image": computers["image"], "images": computers["images"]}

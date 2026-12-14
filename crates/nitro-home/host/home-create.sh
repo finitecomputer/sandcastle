@@ -28,7 +28,9 @@
 # `address` (the parent's public address) and `dns` ({zone, token_file}:
 # a token that edits that zone's DNS, home-dns.py). A parent whose homes
 # run computers (HOME_ENGINE=bridge) also names `engine` and `computers`,
-# and is brought up by home-upgrade.sh before its first home.
+# and is brought up by home-upgrade.sh before its first home. A parent
+# whose homes a hosted platform's page frames names that platform's origin
+# (`embedded_by`, the render's).
 #
 # Made for the home, each only when missing (so a run that stopped is run
 # again to finish), in $NITRO_HOMES/<name> (default ~/.cache/nitro-real/homes):
