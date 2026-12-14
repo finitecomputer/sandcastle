@@ -54,7 +54,10 @@ t0=$(date +%s)
 # each home's deploy pins its KMS key to the new image's PCR0
 # (pin-pcr0.sh), which takes the operator's AWS session: asked for before
 # the engine and the image take minutes, when a home is to be deployed
-mine=$(for h in "$homes"/*/; do [ -e "$h/created" ] && [ "$(cat "$h/parent-dir" 2>/dev/null)" = "$pdir" ] && echo "$h"; done | wc -l)
+mine=0
+for h in "$homes"/*/; do
+    if [ -e "$h/created" ] && [ "$(cat "$h/parent-dir" 2>/dev/null)" = "$pdir" ]; then mine=$((mine + 1)); fi
+done
 if [ "$mine" -gt 0 ]; then
     aws --profile "${AWS_PROFILE:-finite}" sts get-caller-identity --query Account --output text > /dev/null || { say "no AWS session (aws login): each home's deploy pins its KMS key"; exit 1; }
 fi
