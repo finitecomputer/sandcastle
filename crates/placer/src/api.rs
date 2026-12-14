@@ -311,7 +311,17 @@ async fn start(p: &Arc<Placer>, name: &str, req: Request<Incoming>) -> Response<
             match e.json::<Info>(Method::GET, &format!("/v1/containers/{name}"), None, Some(CALL_WAIT)).await {
                 Ok(info) if info.running => {
                     return match e.call_whole(Method::POST, &path, body, Some(START_WAIT)).await {
-                        Ok((s, b)) => answer(s, b),
+                        Ok((s, b)) => {
+                            // a run it started (the one looked at ended
+                            // meanwhile) is the book's: placed as the run
+                            // its engine says, so no mark of the run
+                            // before stays on it
+                            let started = if s < 300 { serde_json::from_slice::<Info>(&b).map(|i| i.started_at_ms).unwrap_or(0) } else { 0 };
+                            if started != 0 {
+                                p.write(|bk| bk.engine_of(name) == Some(e.id.as_str()) && bk.place(name, &e.id, spec.handler.clone(), started).is_ok());
+                            }
+                            answer(s, b)
+                        }
                         Err(Unanswered(err)) => unanswered(e, &err),
                     }
                 }

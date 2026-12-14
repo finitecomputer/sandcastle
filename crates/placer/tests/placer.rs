@@ -604,6 +604,8 @@ async fn probed(placer: &Placer, id: &str) {
 //   at once, not refused (503) until machine-2 counts as gone;
 // - invalid: one awake on machine-2 is still machine-2's: its start is
 //   refused (503), nothing of it starts here, and its held wait holds;
+//   so is one whose start, sent as it ran, started it again there after a
+//   probe marked its run before ended;
 // - restart: a placer started again over the book while machine-2 has not
 //   answered it yet starts another asleep computer here, and still refuses
 //   the awake one;
@@ -658,6 +660,31 @@ async fn an_asleep_computer_wakes_elsewhere_while_its_machine_doesnt_answer() {
         assert_eq!((exit.code, exit.destroyed), (Some(0), false), "{name}: its own exit: {exit:?}");
     }
     probed(&placer, "machine-2").await;
+
+    // a start of the awake one, looked at running, reaches machine-2 only
+    // after it ended there and a probe marked it ended: the run that start
+    // makes is the book's, never left marked ended
+    let holds = wire.holds.load(std::sync::atomic::Ordering::SeqCst);
+    wire.hold.send_replace(Some("/v1/containers/awake/start"));
+    let c = celld.clone();
+    let h = handler.clone();
+    let again = tokio::spawn(async move { c.start("awake", &start_of(PINNED, "basic", &h), true).await });
+    let since = Instant::now();
+    while wire.holds.load(std::sync::atomic::Ordering::SeqCst) == holds {
+        assert!(since.elapsed() < WAIT, "never sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    celld.signal("awake", 15).await.unwrap();
+    let exit = tokio::time::timeout(WAIT, awake).await.expect("its wait ends").unwrap().unwrap();
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    probed(&placer, "machine-2").await;
+    assert!(placer.read(|bk| bk.placement("awake").is_some_and(|p| p.ended)), "marked ended while its start is under way");
+    wire.hold.send_replace(None);
+    tokio::time::timeout(WAIT, again).await.expect("the start ends").unwrap().unwrap();
+    let placed = placer.read(|bk| bk.placement("awake").cloned()).unwrap();
+    assert!(!placed.ended && placed.engine == "machine-2", "the run it started is the book's: {placed:?}");
+    let awake = held("awake");
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // the wire is cut: machine-2 doesn't answer
     wire.cut.send_replace(true);

@@ -334,7 +334,10 @@ waits told their own exits), and cuts the wire: one asleep reads as not
 running and starts here at once, the awake one is refused (503); a
 placer started again with that machine still unknown starts the other
 asleep one here and still refuses the awake one; mended, the ended
-copies there stay ended (not strays) and the awake one is kept.
+copies there stay ended (not strays) and the awake one is kept. Before
+the cut, the awake one's start is held on the wire while it ends there
+and a probe marks it ended; let through, the run it starts is the
+book's, not ended, so the cut still refuses it.
 
 ## Not done
 
