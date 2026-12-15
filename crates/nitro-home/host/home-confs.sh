@@ -46,10 +46,13 @@ host=$name.$(get suffix)
 mkdir -p "$HOME/.cache/nitro-real/locks"
 exec 9> "$HOME/.cache/nitro-real/locks/$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh"][1])' "$P").lock"
 flock 9 || { say "the parent's lock"; exit 1; }
-python3 -I - "$P" "$host" "$H/alloc.json" "$engine" "$K" > "$H/home.json.new" <<'PY'
+# the deploy config the models come from, by its whole path: the render
+# runs in the fragment tree, and the inputs are hashed here
+models_from=$(realpath -e "$(get models_from)")
+python3 -I - "$P" "$host" "$H/alloc.json" "$engine" "$K" "$models_from" > "$H/home.json.new" <<'PY'
 import json, sys
-p, host, a, engine, k = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5]
-c = {"platform_host": host, "fragment_suffix": host, "models_from": p["models_from"], "default_plan": p["default_plan"],
+p, host, a, engine, k, models_from = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5], sys.argv[6]
+c = {"platform_host": host, "fragment_suffix": host, "models_from": models_from, "default_plan": p["default_plan"],
      "operators": p["operators"], "inviter": p["inviter"], "proxy_from": a["host_addr"], "certificate": "wildcard"}
 if p.get("embedded_by"):
     c["embedded_by"] = p["embedded_by"]
@@ -122,7 +125,8 @@ tree=$(get fragment_tree)
 # models come from and their keys (by their hashes), the tree, committed and not, and its build (`cargo
 # xtask build`'s cell/build, by its files' names, sizes and times)
 [ -d "$tree/cell/build" ] || { say "$tree: no build (cargo xtask build there first)"; exit 2; }
-inputs=$( { cat "$H/home.json"; sha256sum < "$(get models_from)"; ( cd "$H/secrets/model-keys" && for k in *; do [ -f "$k" ] && echo "$k $(sha256sum < "$k")"; done ); git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain;
+models_hash=$(sha256sum < "$models_from")
+inputs=$( { cat "$H/home.json"; echo "$models_hash"; ( cd "$H/secrets/model-keys" && for k in *; do [ -f "$k" ] && echo "$k $(sha256sum < "$k")"; done ); git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain;
     find "$tree/cell/build" -type f -printf '%P %s %T@\n' | sort; } | sha256sum | cut -d' ' -f1)
 if [ "$inputs" != "$(cat "$H/out/inputs.sha256" 2>/dev/null)" ] || [ ! -s "$H/out/release/release-id" ]; then
     ( cd "$tree" && cargo xtask home render --conf "$H/home.json" --secrets "$H/secrets" --out "$H/out" ) > "$H/render.log" 2>&1 || { tail -n 20 "$H/render.log" >&2; say "the render"; exit 1; }
