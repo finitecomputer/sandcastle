@@ -47,7 +47,9 @@ MACROFICHE_SHA=b4b4cd7dd282a1d843b05d74bdcc9b14281cda9e
 # half of the container engine's vsock bridge, built for the image's
 # glibc): both from the computers' line at the commit the parent's engine
 # runs (nitro/slots-at-boot, on main), so the bridge speaks the engine's
-# attested session and egress. The guest takes no exec there
+# attested session and egress. The bridge is that line's tip with
+# nitro/bridge-sessions-no-intercepts (a home of sessions opens no vsock
+# 5002), which changes nothing but the bridge's home half. The guest takes no exec there
 # (`sandcastle.agent=none`), runs the image's own start
 # (`sandcastle.start=image`), and formats its sealed scratch disk with the
 # static mke2fs beside it (the computers' nitro/guest-mke2fs.sh build,
@@ -57,7 +59,7 @@ GUEST_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
 MKE2FS=${MKE2FS:-/opt/sandcastle/lib/nitro-mke2fs}
 MKE2FS_SHA256=6a7492a974ad2312961a0ce9ed831fcded4593d1570f7277c1c55f11b1db4ea2
 BRIDGE_REPO=https://github.com/finitecomputer/sandcastle
-BRIDGE_SHA=8d9637f708a5e0483c86b741a3f915c5bd193c40
+BRIDGE_SHA=f77af238035165d973647dde9019871d423fea79
 OPENBAO_VERSION=2.7.2
 # openbao_2.7.2_linux_arm64.tar.gz in the release's checksums.txt, as
 # fragment's crates/devstack/src/openbao_release.rs pins it.
@@ -140,14 +142,19 @@ echo "$MKE2FS_SHA256  $MKE2FS" | sha256sum -c --quiet - || { echo "home-build: $
 "$sandcastle/target/release/sandcastle-nitro-spike" initrd --init "$OUT/guest/sandcastle-guest" --mke2fs "$MKE2FS" --out "$OUT/guest.initrd" > /dev/null
 for b in nitro-key nitro-home-guest nitro-issuer; do cp "$sandcastle/target/release/$b" "$OUT/bin/"; done
 cp "$sandcastle/target/release/nitro-home" "$OUT/nitro-home"
+cp "$sandcastle/target/release/nitro-home-door" "$OUT/nitro-home-door"
 
 say "celld $CELLD_SHA"
-if kept celld "$CELLD_SHA" "$OUT/bin/celld"; then say "celld: kept"; else
+if kept celld "$CELLD_SHA" "$OUT/bin/celld" "$OUT/celld-events"; then say "celld: kept"; else
     clone "$CELLD_REPO" "$CELLD_SHA" "$SRC/celld"
     # its V8 is pinned per target: aarch64's by the fork's own config file
     # (its docs/v8.md)
     ( cd "$SRC/celld" && cargo --config .cargo/aarch64-unknown-linux-gnu.toml build -q --release --locked -p celld )
     cp "$SRC/celld/target/release/celld" "$OUT/bin/celld"
+    # celld's own event names, from its source at the pin: the only names
+    # the home's stats line counts by (console.sh's console_events)
+    grep -rhoE 'event = "[a-z0-9_.-]+"' "$SRC/celld/crates" | sed -E 's/^event = "(.*)"$/\1/' | sort -u > "$OUT/celld-events"
+    [ -s "$OUT/celld-events" ] || { say "celld's source names no event"; exit 1; }
 fi
 
 say "macrofiche $MACROFICHE_SHA and its git"
@@ -199,7 +206,7 @@ def sha(p):
 files = {}
 for name in sorted(os.listdir(os.path.join(out, "bin"))):
     files["bin/" + name] = sha(os.path.join(out, "bin", name))
-for name in ("Image", "guest.initrd", "nitro-home", "guest/sandcastle-guest"):
+for name in ("Image", "guest.initrd", "nitro-home", "nitro-home-door", "guest/sandcastle-guest", "celld-events"):
     files[name] = sha(os.path.join(out, name))
 print(json.dumps({"pins": {"celld": celld, "macrofiche": macrofiche, "fragment": fragment, "sandcastle": sandcastle, "openbao": bao, "caddy": ts, "esbuild": esb, "guest": guest, "bridge": bridge, "mke2fs_sha256": mke2fs, "git": "2.55.0 (macrofiche's xtask engine)"}, "kernel": json.load(open(os.path.join(out, "kernel.json"))), "sha256": files}, indent=1))
 PY

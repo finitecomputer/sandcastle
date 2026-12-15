@@ -14,6 +14,10 @@ name = "nitro-home-guest"
 path = "src/bin/nitro-home-guest.rs"
 
 [[bin]]
+name = "nitro-home-door"
+path = "src/bin/nitro-home-door.rs"
+
+[[bin]]
 name = "nitro-home-seal"
 path = "src/bin/nitro-home-seal.rs"
 
@@ -31,3 +35,7 @@ sandcastle-nitro-attest.workspace = true
 sandcastle-wire.workspace = true
 sandcastle-vm.workspace = true
 libc.workspace = true
+# the door (nitro-home-door): its sockets and timers, and the egress
+# proxy's ClientHello reader
+tokio.workspace = true
+sandcastle-egress.workspace = true

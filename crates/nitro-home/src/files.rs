@@ -29,6 +29,8 @@ pub enum FilesError {
     TooMany,
     #[error("{path}: already there; the home writes its secrets once a boot")]
     Exists { path: String },
+    #[error("{path}: the bundle holds it, and the home makes it itself: refused (a release rendered before the home made its own secrets)")]
+    Held { path: String },
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> FilesError + '_ {
@@ -95,6 +97,30 @@ pub fn write_dir(dir: &Path, files: &BTreeMap<String, String>) -> Result<(), Fil
         return Err(FilesError::Exists { path: dir.display().to_string() });
     }
     fs::DirBuilder::new().mode(0o700).create(dir).map_err(io(dir))?;
+    write_files(dir, files)
+}
+
+/// Adds `files` under `dir`, an owner-only directory already there (the
+/// opened bundle's): none may be there yet, so a name the bundle holds is
+/// refused whole, before anything is written, and never replaced.
+pub fn write_into(dir: &Path, files: &BTreeMap<String, String>) -> Result<(), FilesError> {
+    let meta = fs::symlink_metadata(dir).map_err(io(dir))?;
+    if !meta.is_dir() {
+        return Err(FilesError::NotPlain { path: dir.display().to_string() });
+    }
+    owner_only(dir, &meta)?;
+    for name in files.keys() {
+        check_name(name)?;
+        let path = dir.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(FilesError::Held { path: path.display().to_string() });
+        }
+    }
+    write_files(dir, files)
+}
+
+/// Each file new under `dir` (0600, its directories 0700).
+fn write_files(dir: &Path, files: &BTreeMap<String, String>) -> Result<(), FilesError> {
     for (name, value) in files {
         check_name(name)?;
         let path = dir.join(name);
@@ -136,6 +162,32 @@ mod tests {
         assert_eq!(fs::metadata(d.join("store/host")).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(d.join("store")).unwrap().mode() & 0o777, 0o700);
         assert!(matches!(write_dir(&d, &f), Err(FilesError::Exists { .. })));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: what the home makes is added beside the bundle's files; a name
+    // the bundle holds is refused whole, nothing written, nothing replaced.
+    // Invalid: a directory others may read. Replay: the same files twice.
+    #[test]
+    fn added_beside_and_never_over() {
+        let d = scratch("into");
+        let bundle: BTreeMap<String, String> = [("store/model", "m"), ("door/x", "1")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        write_dir(&d, &bundle).unwrap();
+        let made: BTreeMap<String, String> = [("store/host", "h"), ("door/secret", "s"), ("seal.key", "k")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        write_into(&d, &made).unwrap();
+        let mut all = bundle.clone();
+        all.extend(made.clone());
+        assert_eq!(read_dir(&d).unwrap(), all);
+        assert_eq!(fs::metadata(d.join("seal.key")).unwrap().mode() & 0o777, 0o600);
+        // again: each is there already, so refused before any write
+        assert!(matches!(write_into(&d, &made), Err(FilesError::Held { .. })));
+        let over: BTreeMap<String, String> = [("a-new-one", "n"), ("store/model", "other")].iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        let err = write_into(&d, &over).unwrap_err();
+        assert!(matches!(&err, FilesError::Held { path } if path.ends_with("store/model")), "{err}");
+        assert!(!d.join("a-new-one").exists(), "nothing written");
+        assert_eq!(fs::read_to_string(d.join("store/model")).unwrap(), "m", "nothing replaced");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(write_into(&d, &BTreeMap::new()), Err(FilesError::NotOwnerOnly { .. })));
         fs::remove_dir_all(&d).unwrap();
     }
 

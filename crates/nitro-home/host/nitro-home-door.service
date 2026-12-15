@@ -1,0 +1,19 @@
+# The parent's front door for homes that sleep (docs/nitro-home.md, "A home
+# asleep"), installed by home-door.sh: every home's 443, routed by server
+# name. It starts a home at its first connection or its next wake entry,
+# and stops it once idle, so the homes' own units are not enabled: a
+# parent's reboot leaves them asleep until something needs them.
+[Unit]
+Description=Fragment homes' front door: routes by server name, wakes homes asleep, puts idle ones to sleep
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target
+Conflicts=haproxy.service
+
+[Service]
+ExecStart=/usr/local/bin/nitro-home-door --idle-s 900
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

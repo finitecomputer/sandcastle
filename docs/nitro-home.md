@@ -36,7 +36,7 @@ only the home holds the bucket's credentials.
 | The cell | fragment master's release build. The home deploys it to the bucket at boot whenever its release changed | The bucket |
 | The identity door | fragment's `crates/identity-door` in its passkey mode, at `<platform>/__door`, playing WorkOS's endpoints to the cell | The encrypted disk (accounts, public keys, hashes) |
 | macrofiche | The fragments' git, the code-store contract, at `<platform>/__git` (the CLI and computers reach it there) | The encrypted disk |
-| OpenBao | celld's secrets backend, in memory (`-dev`), seeded from the sealed bundle at each boot; its root token is revoked once the cell's is minted | Memory |
+| OpenBao | celld's secrets backend, in memory (`-dev`), seeded at each boot from the sealed bundle and the secrets the home makes; its root token is revoked once the cell's is minted | Memory |
 | Caddy | The front door: TLS ended here, its certificates got by TLS-ALPN-01 (the platform's at the start, a fragment's on its first visit, once `nitro-home-guest ask` says the cell holds that name) | The encrypted disk |
 
 ## A boot
@@ -68,10 +68,18 @@ The workload (`host/entry.sh`) then:
 2. prints an attestation document, whose PCR0 the key policy names;
 3. opens the sealed bundle: its key comes from KMS over TLS the guest ends
    (`nitro-key wake`), and its files go to a tmpfs;
-4. opens the data disk with dm-crypt, under a key from KMS. On the first
-   boot `nitro-key new` makes it and writes its wrapped form to the disk's
-   first block; later boots use `nitro-key wake`;
-5. seeds OpenBao, then starts macrofiche, the door and the certificate
+4. opens the data disk with dm-crypt, under a key from KMS. A disk whose
+   first block is blank is new: `nitro-key new` makes its key, the home
+   makes its filesystem, and then writes the key's wrapped form to the
+   first block (so a disk whose making stopped before its header was
+   written is still blank, and made anew). Later boots use `nitro-key
+   wake`. A disk with a header that opens to no filesystem (a header
+   copied from another disk, blocks damaged or changed, or a header
+   written only in part) is refused, and nothing on it is erased: the
+   home stays down until its first block is blanked, which gives up what
+   the disk held. A blank first block still reads as a new disk;
+5. makes its own secrets ("Secrets", below), seeds OpenBao with them and
+   the bundle's, then starts macrofiche, the door and the certificate
    check;
 6. deploys the release to the bucket when it changed, then starts celld;
 7. starts Caddy last, once what it lets in is ready behind it.
@@ -104,13 +112,42 @@ The key's policy:
   inside an envelope to the document's key. `nitro-key` takes that answer
   only from KMS's own TLS, which ends in the guest.
 
-The bundle holds:
+The bundle holds only what is given from outside:
 
-- the cell's store secrets: the host secret, the code store's key, the
-  door client's secret and the model key;
-- the door's own secret;
+- the model keys, one for each key the home's models call with (each the
+  cell's store secret by the name its deploy config gives it);
 - the fleet bucket's credentials, for an IAM user whose policy names that
-  bucket alone, so the parent's role cannot reach it.
+  bucket alone, so the parent's role cannot reach it;
+- the bucket counter's place and credentials (`bucket-counter.json`), for
+  another IAM user, which reaches `homes/<name>/` in the counter bucket
+  alone.
+
+Every secret of the home's own is made in the home, never on the
+operator's machine (`src/made.rs`, `nitro-home-guest made`):
+
+- **Lasting:** the cell's host secret (what the cell seals its stored
+  values with) and the fleet bucket's seal key (celld's
+  `CELLD_BUCKET_SEAL`, with the counter's place). Each is HKDF-SHA256,
+  under a label of its own, of the home's key: a data key KMS makes at the
+  home's first boot (`nitro-key new`), released only to its image. Its
+  wrapped form is kept beside the bucket's counter
+  (`homes/<name>/home-key`, outside the fleet prefix the bucket's
+  migration copies, written only where none is), and the key itself on
+  the encrypted disk, so a wake asks nothing more. A new disk takes it
+  from beside the counter (`nitro-key wake`). With none there, a key is
+  made only while the home holds no data, in the fleet prefix or beside
+  the counter: one made again would open nothing the first sealed, so a
+  home whose key is gone is refused, and nothing is made.
+- **New each boot,** since nothing they sign outlives a restart: the
+  door's own secret (its sign-in flows and states, ten minutes at most),
+  the cell's secret at the door (its `WORKOS_KEY`; the door's config gets
+  its SHA-256 at boot), and the code store's key (the cell's tokens for
+  macrofiche, fifteen minutes at most; macrofiche reads the public half
+  from its file). A restart in the middle of a sign-in asks the person to
+  start it again.
+
+A bundle that holds a secret the home makes (a release rendered before
+the home made its own) is refused.
 
 `cargo xtask home render` (fragment, `nitro/m1-home-render`, a draft until
 a home runs the self-hosted box) writes what the image carries and what
@@ -160,23 +197,114 @@ end; the pause, from the restart to serving, 10.2 to 11.8 s; a rollback
 fragments) unchanged across each. The measuring boot reads PCR0 in 0.9 s,
 the same PCR0 as the image's own boot.
 
+## Upgrades
+
+One command on the operator's machine upgrades a parent and every home on
+it, and brings a new parent up before its first home:
+
+    host/home-upgrade.sh --parent <dir>
+
+1. **The engine** (`parent-engine.sh`, on the parent): sandcastle at the
+   commit the homes' bridge is built from (`home-build.sh`'s `BRIDGE_SHA`),
+   so the engine, its guest and the bridge speak one session; its guest
+   kernel and nft; installed in `/opt/sandcastle` with its config and its
+   two units (sandcastle's docs/nitro.md, "Restarts"). It restarts only
+   when something changed, and the running computers are adopted, never
+   stopped.
+2. **The computer image**: built for arm64 on the parent's Docker from the
+   fragment tree and ref `homes.json` names (`computers`), loaded into the
+   engine under the name celld gives it, measured there, its NSM document
+   verified on the operator's machine. A PCR0 is the image with the
+   engine's guest, kernel and firmware, so the verified ones are kept in
+   `<dir>/measured.json` by the hash of the engine's installed files, and
+   none is taken on the engine's word. `<dir>/computers.json` then names
+   the image and the PCR0s every home pins: this one and the two before,
+   each verified under the engine installed now, so a computer of the
+   image before still starts. Each is measured again after an engine
+   change, or when the engine claims another PCR0 for it (an image loaded
+   again gets a new verity salt). It is dropped once the engine answers
+   that it doesn't hold it. Any other answer, or none, stops the upgrade
+   before a home is touched. So does a pin with no image key (a
+   `computers.json` from before keys were kept), unless it is this
+   image's PCR0: its operator gives it a key or takes it out.
+3. **Each home** of the parent, one at a time: its confs and release
+   written again (`home-confs.sh`: rendered again when the render's conf,
+   the deploy config its models come from or their keys, or the fragment
+   tree changed), then its deploy
+   (`home-deploy.sh --home`, "Deploys" above). A deploy never touches the
+   home's data: its encrypted disk and its bucket stay, the restart is
+   graceful, and a start that is not healthy goes back onto the image
+   before by itself.
+
+Steps 1 and 2 keep what is unchanged. Step 3 deploys each home again even
+when nothing changed: its image is built again to the same PCR0 (the
+build is reproducible) and switched to, a graceful restart whose pause
+was 6 to 8 s on preview's parent, its data and certificate kept. So an
+upgrade with nothing new takes about a minute a home. Step 3 takes the
+operator's AWS session: each deploy pins the
+home's KMS key to its new image's PCR0 (`pin-pcr0.sh`), and the command
+asks for the session before it starts when the parent has homes. A home is added with `home-create.sh --parent <dir>` after the
+parent's first upgrade.
+
+**Preview's host.** Preview's private homes run on one always-on parent:
+an `m8g.2xlarge` (8 vCPUs, 32 GiB, a 22 GiB sandbox pool) in the Finite
+AWS account's `us-east-2`, tagged `Name=nitro-homes-test`, behind
+`*.homes.finite.house`. Its operator directory is
+`~/.cache/nitro-real/homes-preview` on the operator's machine (`homes.json`,
+`computers.json`; never in a repo), and preview's config lists each home's
+door (fragment's `private_homes`). To upgrade it: update the fragment tree
+`homes.json` names (`fragment_tree`, `door`, `computers.fragment`), run
+`cargo xtask build` there, then `home-upgrade.sh --parent
+~/.cache/nitro-real/homes-preview`. Its sizes: each home 2 vCPUs (shared)
+and 3 GiB; the engine's computers at most 15,872 MiB of the pool, two
+computers of the cell's size (2 vCPUs, 6 GiB) awake at once.
+
 ## Logs and numbers
 
-The parent sees the home's console. A home with no exec says how it is in
-numbers there, never in anyone's words:
+The parent sees the home's console: sandcastle's guest sends it every line
+of the home's stdout and stderr. So the console carries the home's own
+`home: …` lines alone, its steps and counts, never anyone's words
+(`host/console.sh`). Every other line, each program's own, goes to a file
+inside the home: a tmpfs until the data disk opens, then `log/` on that
+encrypted disk. Each service starts with the console's descriptor closed.
+celld's log, its cells' `console.log` lines among it, never reaches the
+parent; nor do a failed deploy's or migration's words (the console says
+which step failed, and its log is on the disk).
 
 - **at each boot:** its steps and their times, how many accounts its door
-  holds, the bucket's migration (objects, bytes), and its time to serve;
+  holds, the bucket's migration (objects, bytes), and its time to serve
+  (and if the console's own file can't open, one fixed line,
+  `home: failed: its console`);
+- **at its stop:** `stopped` once the data disk is closed, nothing of the
+  home's holding it, or that it was left open;
 - **a line a minute** (`home: stats {…}`): resident cells, the isolates'
   census (cells, heap and external bytes, requests), the deployment's
   version and generation, memory, load, the data disk's use, celld's RSS,
-  and celld's WARN and ERROR lines since the last minute, counted by their
-  event's name.
+  the computer starts the bridge refused (an image this home doesn't pin,
+  or a computer that didn't attest), and celld's WARN and ERROR lines
+  since the last minute, counted (a line still being written counts in
+  the next minute's, whole):
+  - celld's own lines by their event's name, when it is one of celld's own
+    (`celld-events` in the image, which `home-build.sh` takes from celld's
+    source at its pin), and any other as `other`;
+  - a cell's `console.warn` and `console.error` lines as `app.warn` and
+    `app.error`, by their level alone. celld logs those with `WARN ` or
+    `ERROR ` before their words, so a `console.log` whose words begin so
+    counts too.
+
+  A line's text is never what is counted, so a message that carries a
+  path or a person's words names nothing on the console.
+  `host/console-test.sh` checks each of these, and that `entry.sh` says
+  nothing but through `console.sh`. `host/boot-test.sh` boots `entry.sh`
+  whole in a container, every program it starts a stand-in whose lines
+  carry a canary, and reads its console as the parent does: each line is a
+  `home: ` line, none has the canary, the stop closes the data disk with
+  nothing holding it, and the canary is on the home's disk.
 
 `host/home-status.sh` (on a parent, as root) answers JSON for each home
 unit on it (state, restarts, slot, time to serve, door accounts, last
-stats, the last hour's boots, failures, error lines and refused computer
-starts), the computers' engine (its health: VMs and memory), the Nitro
+stats, the last hour's boots and failures, and its stats lines' warnings
+and errors and refused computer starts, summed), the computers' engine (its health: VMs and memory), the Nitro
 pool (CPUs, memory and PCIe slots free) and the host. `host/nitro-status.sh`
 asks every parent listed on the operator's machine and prints a line per
 home and per parent (`--json` for the whole).
@@ -198,8 +326,10 @@ door is what a hosted platform's "Add a private agent" asks (fragment's
 `private_home.door`). `<dir>/homes.json`, the operator's, names what the
 parent's homes share (its ssh host, the suffix, the region, the parent's
 instance role, the fleet and counter buckets, the fragment tree that
-renders, the models, the inviter's npub, a home's size, and the CID and
-subnet bases). Each home's own files are in `~/.cache/nitro-real/homes/<name>`
+renders, the deploy config whose private models its homes run (fragment's
+xtask/src/home.rs, `models_from`) and the file of each key those models
+call with (`model_keys`), the inviter's npub, a home's size, and the CID
+and subnet bases). Each home's own files are in `~/.cache/nitro-real/homes/<name>`
 on the operator's machine. The command makes, each only when missing (a
 run that stopped is run again to finish):
 
@@ -208,11 +338,12 @@ run that stopped is run again to finish):
 2. **its key** (KMS, tagged): admins seal with it and never open; the
    parent's role opens it only for the home's own image, which the first
    deploy pins (until then, no image);
-3. **its bucket's credentials:** an IAM user that reaches the prefix
+3. **its buckets' credentials:** an IAM user that reaches the prefix
    `<name>/` of the fleet bucket and nothing else (its list limited to that
-   prefix too), and the bucket's seal (celld#30): a new key, and a counter
-   at `homes/<name>/bucket` in the counter bucket, behind an IAM user of
-   its own;
+   prefix too), and the bucket's counter (celld#30) at
+   `homes/<name>/bucket` in the counter bucket, behind an IAM user of its
+   own that reaches `homes/<name>/` alone. The bucket's seal key is the
+   home's own ("Secrets");
 4. **its confs and release:** `cargo xtask home render` with
    `proxy_from` (below), and a launcher conf with no port forwarded;
 5. **its DNS** (`home-dns.py`, a token that edits the zone's DNS alone):
@@ -240,20 +371,19 @@ machine); the parent's build is shared, and a step whose pin and outputs
 are unchanged is kept, so a new parent given another's `out/` builds only
 the sandcastle tree.
 
-**The SNI router.** Several homes cannot each have the parent's 443
-forwarded. `home-router.sh` runs HAProxy there in TCP mode: it reads each
-connection's ClientHello for its server name and passes the connection,
-untouched, to the home that holds the name (its `HOME_PLATFORM`
-exactly, or any name under its `HOME_SUFFIX`), first sending the PROXY
-protocol's header (v2) with the client's address. TLS still ends in the
-home, and Let's Encrypt's TLS-ALPN-01 passes through the same way. The
-home's Caddy reads that header from the parent's address alone
-(`proxy_from`), so the client's address reaches celld as before. A name no
-home holds, or no name, is closed. The router's config is written from the
-homes' running confs at each switch, and HAProxy reloads only when it
-changed (open connections stay on the old process, for up to an hour).
-It logs abnormal connections alone. A parent whose one home takes 443
-forwarded can run no router.
+**The front door.** Several homes cannot each have the parent's 443
+forwarded. `nitro-home-door` (`home-door.sh` installs it; it replaced the
+HAProxy router of 2026-11-22) reads each connection's ClientHello for its
+server name, without taking it, and passes the connection untouched to the
+home that holds the name (its `HOME_PLATFORM` exactly, or any name under
+its `HOME_SUFFIX`), first sending the PROXY protocol's header (v2) with the
+client's address. TLS still ends in the home, and Let's Encrypt's
+TLS-ALPN-01 passes through the same way. The home's Caddy reads that
+header from the parent's address alone (`proxy_from`), so the client's
+address reaches celld as before. A name no home holds, or no name, is
+closed. The door reads the homes' running confs every 30 s and at each
+switch (a reload). It also wakes and sleeps them: "A home asleep", below. A
+parent whose one home takes 443 forwarded runs no door.
 
 **Slots.** The Nitro driver's sandbox slot budget is set in sysfs and a
 reboot puts it back to 4, so `parent-ready.sh` installs `nitro-slots.service`,
@@ -272,6 +402,60 @@ instance role; test homes of 1 overcommitted vCPU and 1.5 GiB each,
 | from the operator's machine | each home answered 200 through its own certificate |
 | one home restarted | it was down 8.0 s; the other nine answered every probe (two a second, none failed, no gap over the probe's) |
 | the parent rebooted | its homes and the router came back by themselves |
+
+## A home asleep
+
+A home that nothing needs is stopped, and started again when something
+does (the private-agents design, milestone 1: "sleep = reboot at worst").
+The parent's front door decides, from what it sees itself:
+
+- **It wakes a home** at a connection to one of its names that the home
+  does not take within 0.3 s: `systemctl start nitro-home@<name>`, the
+  connection held until the home's 443 answers (at most 120 s). The home's
+  Caddy starts last, so a home that answers is serving. It wakes a home
+  too at its next wake entry's minute (below).
+- **It puts a home to sleep** (`systemctl stop`: the launcher's graceful
+  stop, celld's preserve handoff) when all of these hold: no connection
+  open, quiet for its idle time (`--idle-s`, 15 min by default: from the
+  later of its last connection and its unit's start, so a start the door
+  did not make, a deploy's switch, an operator's, the parent's boot, gets
+  the whole idle), none of its computers running by the engine's listing
+  (a computer is the home's when its start's `egressTo` is one of the
+  home's `to_guest` sockets: a home asleep would cut its egress), and no
+  wake entry due within the idle time. Anything it cannot tell (the engine
+  or the bucket not answering, a unit whose start does not read) keeps the
+  home awake.
+- **Its next wake** is its first wake entry's minute after now. celld
+  keeps those entries in the home's sealed bucket under
+  `sealed/wake/entries/<minute>/`, their names plain (celld's
+  `docs/services/sealed-bucket.md`: names, sizes and write times stay
+  visible), so the parent lists them itself with its own role, for a home
+  asleep or crashed alike. An entry more than 2 min past is taken as
+  delivered (celld's 1970 inventory seed among them) and neither keeps a
+  home awake nor wakes it; a home put to sleep is not woken again within a
+  minute.
+- **What it says:** a JSON line for each wake (`why`: connection or alarm;
+  `answer_ms`, from the unit's start to the home's 443 answering; then the
+  first byte of the connection that woke it), each sleep (`stop_ms`, the
+  next wake), and anything that failed. No visit is logged. The home's own
+  steps are its unit's lines (`home +<ms>: …`: the clock, the attestation,
+  the secrets, the disk, the door, OpenBao, the bucket, celld, Caddy).
+
+The homes' units are not enabled at boot: the door starts each when
+needed, so a parent's reboot leaves every home asleep until then. The
+parent's role needs `s3:ListBucket` on each home's bucket, under its
+prefix's `sealed/wake/entries/`.
+
+Measured on 2026-12-09 on the test parent (m8g.2xlarge), a home of
+1 vCPU and 4 GiB with no engine, woken by a request once the door had put
+it to sleep, 5 wakes: the home answered in 5.4 s (5.0–5.5), the request's
+first byte came at 6.0 s at the door. Its steps (medians): the sandbox up
+0.76 s, the secrets 0.22 s and the disk 0.18 s (a KMS call each),
+OpenBao 1.0 s, celld 2.7 s, Caddy 0.3 s. Before a wake skipped the
+bucket's seal check once the disk had seen it (10 wakes), the home
+answered in 6.1 s (5.6–11.4): that check cost 1.1 s, once 5.8 s. A stop
+takes about 1 s. The first wake after the parent's reboot took 8.6 s, its
+page cache cold.
 
 ## A home's size and speed (S9)
 
@@ -411,17 +595,43 @@ records, one for each `accounturi`, then the old one removed.
 ## Computers
 
 Lane A's engine (sandcastle's Nitro backend) runs on the parent.
-`sandcastle-bridge` carries its sockets over vsock (ports 5000 to 5002 on
-the home's CID), and celld reaches the engine as it reaches the krun engine
+`sandcastle-bridge` carries its sockets over vsock (ports 5000 and 5001 on
+the host's CID, and the computers' egress sessions into the home on 5003),
+and celld reaches the engine as it reaches the krun engine
 (`CELLD_CONTAINER_ENGINE=krun:/run/sandcastle/engine.sock`). With no engine
 (`HOME_ENGINE=none`), fragments and apps work, and a computer is refused,
 typed.
 
 Each computer is reached over its attested session alone (lane A's PR 6),
-and its egress runs through the home (PR 8: port 5003, the home's CA). The
+and its egress runs through the home (PR 8: port 5003, the home's CA). Its
+intercepts (the calls celld answers for it, signed as its agent, with the
+owner's tokens) reach celld's handler inside the home over that same
+session. No port lets the parent reach that handler: the bridge refuses
+`--intercepts` beside `--sessions`, since the handler trusts its caller to
+say which computer is calling. The
 home's bridge claims a computer at its start against the PCR0s pinned in
 the home's image (`/opt/fragment-home/pins`): a start of any other image
 is refused, and counts as a failed start.
+
+**Several homes' computers on one parent.** A parent whose homes run
+computers says so in its `homes.json` (`HOME_ENGINE=bridge` in `env`), and
+`home-confs.sh` gives each home the rest:
+
+- the launcher runs the bridge's parent half for the home's life
+  (`parent_bridge`: `sandcastle-bridge parent --vsock
+  /run/nitro-home/<name>/vsock/v.sock --engine
+  /var/lib/sandcastle-engine/engine.sock`), so its celld reaches the
+  parent's one engine;
+- the engine sends the home's computers' egress to the home's own socket,
+  `/run/nitro-home/<name>/egress.sock` (the home's bridge names it at each
+  start: `HOME_EGRESS_TO`, `--egress-to`), which the launcher relays into
+  the home's vsock 5003; the engine takes only ends under
+  `/run/nitro-home/` (`nitro.session_egress_allow`). The front door counts
+  a home's running computers by that socket, so a home stays awake while
+  one runs;
+- the render's `computers` (the image a new computer starts from, by the
+  name celld gives it) and the pins come from the parent's
+  `computers.json`, which `home-upgrade.sh` writes.
 
 ## Phase 1's acceptance
 
@@ -501,7 +711,9 @@ Each item is with the design PR that closes it
 
 Outside the parent:
 
-- the operator's machine saw every secret it sealed;
+- the operator's machine saw the secrets it sealed, which are only those
+  given from outside (the model keys and the two IAM users' keys); every
+  secret of the home's own is made in the home ("Secrets");
 - OpenRouter sees the agents' prompts (the model route);
 - an email in an invite is the invite's word, not verified;
 - whoever can change the zone's DNS (its DNS host's account, or a token

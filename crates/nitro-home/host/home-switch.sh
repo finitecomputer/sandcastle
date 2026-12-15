@@ -15,10 +15,11 @@
 # without one ("serving behind it"): that counts, its certificate
 # "pending"; once it has had one, a start without one is a failure.
 #
-# With --home (home-name.sh), one of several homes on the parent: its unit
-# is enabled once it serves (a parent's reboot starts it again), and the
-# parent's SNI router is written again (home-router.sh), so a new home is
-# reached from its first start.
+# With --home (home-name.sh), one of several homes on the parent: the
+# parent's front door is installed from the slot and reads the homes'
+# confs again (home-door.sh), so a new home is reached from its first
+# start. Its unit is not enabled: the door starts it when it is needed, and
+# puts it to sleep when it is not.
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 source "$here/home-name.sh"
@@ -75,10 +76,9 @@ start() {
 point current "$target"
 [ -n "$ran" ] && [ "$ran" != "$target" ] && point previous "$ran"
 if [ -n "$name" ]; then
-    "$here/home-router.sh" >&2
+    "$here/home-door.sh" "$target/nitro-home-door" >&2
 fi
 if got=$(start); then
-    [ -z "$name" ] || systemctl enable -q "$unit"
     read -r pause certificate <<< "$got"
     echo "{\"slot\": \"$(basename "$target")\", \"pause_ms\": $pause, \"door_accounts\": \"${before:-?}\", \"certificate\": \"$certificate\"}"
     exit 0

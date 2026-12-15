@@ -19,30 +19,40 @@
 # `region`, `parent_role` (the parent's instance role, which the keys
 # name), `fleet_bucket` and `counter_bucket` (each home its prefix in
 # both), `fragment_tree` (a fragment tree after `cargo xtask build`, which
-# renders the release), `models_file`, `model_key_file`, `default_plan`,
-# `operators`, `inviter` (the platform's npub whose asks make accounts),
-# `size` ({vcpus, memory_mib, cpu_overcommit, data_gib, scratch_gib}),
+# renders the release), `models_from` (the deploy config whose private
+# models its homes run), `model_keys` ({<a key's name>: <its file>}),
+# `default_plan`, `operators`, `inviter` (the platform's npub whose asks
+# make accounts), `size` ({vcpus, memory_mib, cpu_overcommit, data_gib,
+# scratch_gib}),
 # `cid_base`, `subnet` (`a.b`: home n is on a.b.n.0/24), `env` (more
 # settings for every home, such as HOME_ENGINE=none), `door` ([<fragment
 # tree>, <git ref>]: the identity door's source, home-deploy.sh --door),
 # `address` (the parent's public address) and `dns` ({zone, token_file}:
-# a token that edits that zone's DNS, home-dns.py).
+# a token that edits that zone's DNS, home-dns.py). A parent whose homes
+# run computers (HOME_ENGINE=bridge) also names `engine` and `computers`,
+# and is brought up by home-upgrade.sh before its first home. A parent
+# whose homes a hosted platform's page frames names that platform's origin
+# (`embedded_by`, the render's).
 #
 # Made for the home, each only when missing (so a run that stopped is run
 # again to finish), in $NITRO_HOMES/<name> (default ~/.cache/nitro-real/homes):
 #
-#  1. its place on the parent: the first number n no home there holds, and
-#     from it a CID, a tap and a /24;
+#  1. its place on the parent: the first number n no home there holds (any
+#     operator directory's home on the same ssh host), and from it a CID, a
+#     tap and a /24;
 #  2. its KMS key (tagged), which admins may seal with and never open, and
 #     which the parent's role opens only for the home's own image (until
 #     its first deploy pins one, no image);
 #  3. its fleet-bucket credential: an IAM user that reaches <name>/ in the
-#     fleet bucket and nothing else, and its bucket's seal (celld#30): a
-#     new key, and a counter at homes/<name>/bucket in the counter bucket
-#     behind an IAM user of its own;
+#     fleet bucket and nothing else, and its bucket's counter (celld#30) at
+#     homes/<name>/bucket in the counter bucket, behind an IAM user of its
+#     own that reaches homes/<name>/ alone (the home keeps its own key's
+#     wrapped form there too). The bucket's seal key, like every secret of
+#     the home's own, is made in the home (docs/nitro-home.md, "Secrets");
 #  4. its render conf, its launcher conf (behind the parent's SNI router:
 #     no port forwarded, the PROXY protocol from the parent's address) and
-#     its release (`cargo xtask home render`);
+#     its release (`cargo xtask home render`): home-confs.sh, which
+#     home-upgrade.sh runs again for each home;
 #  5. its DNS (home-dns.py): its name and its fragments' pointing at the
 #     parent (their CAA is the suffix's, which names the issuer's account
 #     alone: docs/nitro-issuer.md);
@@ -55,7 +65,8 @@
 #     NITRO_ISSUER, default the tree's target/release/nitro-issuer),
 #     answers, and the home serves it within seconds.
 #
-# Secrets go only into the home's directory (owner-only) and its sealed
+# The home's directory (owner-only) holds only what is given from outside:
+# the model key and the two IAM users' keys, which go into its sealed
 # bundle; nothing secret is printed or passed on a command line. Every AWS
 # resource is tagged project=nitro-spike, lane=home, home=<name>.
 set -euo pipefail
@@ -103,16 +114,26 @@ aws sts get-caller-identity --query Account --output text > /dev/null || { say "
 account=$(aws sts get-caller-identity --query Account --output text)
 mkdir -p "$H/secrets/aws" "$H/kms" "$H/attest"
 
-# 1. its place on the parent
+# 1. its place on the parent: chosen under a lock per parent host, so two
+# creates at once never take one number, CID or tap
+mkdir -p "$HOME/.cache/nitro-real/locks"
+exec 7> "$HOME/.cache/nitro-real/locks/$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh"][1])' "$P").alloc.lock"
+flock 7 || { say "the parent's place lock"; exit 1; }
 if [ ! -s "$H/alloc.json" ]; then
     python3 -I - "$homes" "$name" "$P" > "$H/alloc.json.new" <<'PY'
 import glob, json, os, sys
 homes, name, conf = sys.argv[1:4]
 p = json.load(open(conf))
+# every home on the same parent host, whichever operator directory names it
+def host(d):
+    try:
+        return json.load(open(os.path.join(d, "homes.json")))["ssh"][1]
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
 taken = set()
 for a in glob.glob(f"{homes}/*/alloc.json"):
     o = json.load(open(a))
-    if o["parent"] == os.path.dirname(conf):
+    if o["parent"] == os.path.dirname(conf) or host(o["parent"]) == p["ssh"][1]:
         taken.add(o["n"])
 n = next(i for i in range(1, 255) if i not in taken)
 net = f"{p['subnet']}.{n}"
@@ -120,6 +141,7 @@ print(json.dumps({"parent": os.path.dirname(conf), "n": n, "cid": p["cid_base"] 
 PY
     mv "$H/alloc.json.new" "$H/alloc.json"
 fi
+exec 7>&-
 alloc() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$H/alloc.json" "$1"; }
 say "place: n=$(alloc n), cid $(alloc cid), tap $(alloc tap)"
 
@@ -167,57 +189,26 @@ user "nitro-home-$name-counter" "$counter_doc" "$H/secrets/aws/counter-key"
 read -r id secret < "$H/secrets/aws/fleet-key"
 printf '%s' "$id" > "$H/secrets/aws/access-key-id"
 printf '%s' "$secret" > "$H/secrets/aws/secret-access-key"
-if [ ! -s "$H/secrets/bucket-seal.json" ]; then
-    python3 -I - "$H/secrets/aws/counter-key" "$counter" "$name" "$region" > "$H/secrets/bucket-seal.json.new" <<'PY'
-import base64, json, secrets, sys
+if [ ! -s "$H/secrets/bucket-counter.json" ]; then
+    python3 -I - "$H/secrets/aws/counter-key" "$counter" "$name" "$region" > "$H/secrets/bucket-counter.json.new" <<'PY'
+import json, sys
 keyfile, bucket, name, region = sys.argv[1:5]
 kid, ksecret = open(keyfile).read().split()
-print(json.dumps({"key": base64.b64encode(secrets.token_bytes(32)).decode().rstrip("="),
-                  "counter": {"bucket": f"s3://{bucket}", "name": f"homes/{name}/bucket", "region": region,
-                              "access_key_id": kid, "secret_access_key": ksecret}}))
+print(json.dumps({"bucket": f"s3://{bucket}", "name": f"homes/{name}/bucket", "region": region, "access_key_id": kid, "secret_access_key": ksecret}))
 PY
-    mv "$H/secrets/bucket-seal.json.new" "$H/secrets/bucket-seal.json"
+    mv "$H/secrets/bucket-counter.json.new" "$H/secrets/bucket-counter.json"
 fi
-install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
-say "its bucket's credentials and seal made"
+say "its buckets' credentials made"
 
-# 4. its confs and release
+# 4. its confs and release (home-confs.sh, which home-upgrade.sh runs
+# again for each home before its deploy)
+"$here/home-confs.sh" "$name" --parent "$pdir"
 host=$name.$(get suffix)
-python3 -I - "$P" "$host" "$(alloc host_addr)" > "$H/home.json" <<'PY'
-import json, sys
-p, host, parent = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
-print(json.dumps({"platform_host": host, "fragment_suffix": host, "models_file": p["models_file"], "default_plan": p["default_plan"],
-                  "operators": p["operators"], "inviter": p["inviter"], "proxy_from": parent, "certificate": "wildcard"}, indent=1))
-PY
-python3 -I - "$P" "$H/alloc.json" "$(cat "$H/kms/key-id")" "$host" "$fleet" "$name" > "$H/launcher.json" <<'PY'
-import json, sys
-p, a = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-key, host, fleet, name = sys.argv[3:7]
-s = p["size"]
-# the paths are home-stage.sh's: the slot's, and the home's own disks and sockets
-print(json.dumps({"dir": "", "vsock_dir": "", "kernel": "", "initrd": "", "image_json": "", "image_config": "", "sealed": "", "data": "", "scratch": "",
-    "kms_key": key, "data_gib": s["data_gib"], "scratch_gib": s["scratch_gib"], "vcpus": s["vcpus"], "memory_mib": s["memory_mib"],
-    "cpu_overcommit": s["cpu_overcommit"], "cid": a["cid"], "tap": a["tap"], "host_addr": a["host_addr"], "guest_addr": a["guest_addr"],
-    "dns": "1.1.1.1", "entrypoint": ["/opt/fragment-home/entry.sh"],
-    "env": [f"HOME_BUCKET=s3://{fleet}/{name}", f"HOME_REGION={p['region']}", f"HOME_PLATFORM={host}", f"HOME_SUFFIX={host}"] + p["env"],
-    "inbound_tcp": []}, indent=1))
-PY
-[ -e "$H/pins" ] || echo "# the computer images this home starts (none yet)" > "$H/pins"
-python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["ssh"])' "$P" > "$H/parent"
-tree=$(get fragment_tree)
-# rendered again only when its conf changed: a render stamps its time
-# (FRAGMENT_DEPLOYED_AT), so a new one is a new image and a new PCR0
-if [ "$(sha256sum < "$H/home.json")" != "$(cat "$H/out/home.json.sha256" 2>/dev/null)" ] || [ ! -s "$H/out/release/release-id" ]; then
-    ( cd "$tree" && cargo xtask home render --conf "$H/home.json" --secrets "$H/secrets" --out "$H/out" ) > "$H/render.log" 2>&1 || { tail -n 20 "$H/render.log" >&2; say "the render"; exit 1; }
-    sha256sum < "$H/home.json" > "$H/out/home.json.sha256"
-    say "its release rendered"
-fi
 
 # 5. its DNS
 "$here/home-dns.py" "$P" point "$host" >&2
 
 # 6. its first deploy (a wildcard home's certificate is answered during it)
-echo "$pdir" > "$H/parent-dir"
 door=$(python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["door"])' "$P")
 NITRO_HOME_DIR=$H "$here/home-deploy.sh" --home "$name" --door $door
 
