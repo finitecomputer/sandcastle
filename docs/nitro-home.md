@@ -114,7 +114,8 @@ The key's policy:
 
 The bundle holds only what is given from outside:
 
-- the model key (the cell's store secret for its model route);
+- the model keys, one for each key the home's models call with (each the
+  cell's store secret by the name its deploy config gives it);
 - the fleet bucket's credentials, for an IAM user whose policy names that
   bucket alone, so the parent's role cannot reach it;
 - the bucket counter's place and credentials (`bucket-counter.json`), for
@@ -228,7 +229,8 @@ it, and brings a new parent up before its first home:
    image's PCR0: its operator gives it a key or takes it out.
 3. **Each home** of the parent, one at a time: its confs and release
    written again (`home-confs.sh`: rendered again when the render's conf,
-   the models or their key, or the fragment tree changed), then its deploy
+   the deploy config its models come from or their keys, or the fragment
+   tree changed), then its deploy
    (`home-deploy.sh --home`, "Deploys" above). A deploy never touches the
    home's data: its encrypted disk and its bucket stay, the restart is
    graceful, and a start that is not healthy goes back onto the image
@@ -324,8 +326,10 @@ door is what a hosted platform's "Add a private agent" asks (fragment's
 `private_home.door`). `<dir>/homes.json`, the operator's, names what the
 parent's homes share (its ssh host, the suffix, the region, the parent's
 instance role, the fleet and counter buckets, the fragment tree that
-renders, the models, the inviter's npub, a home's size, and the CID and
-subnet bases). Each home's own files are in `~/.cache/nitro-real/homes/<name>`
+renders, the deploy config whose private models its homes run (fragment's
+xtask/src/home.rs, `models_from`) and the file of each key those models
+call with (`model_keys`), the inviter's npub, a home's size, and the CID
+and subnet bases). Each home's own files are in `~/.cache/nitro-real/homes/<name>`
 on the operator's machine. The command makes, each only when missing (a
 run that stopped is run again to finish):
 
@@ -708,7 +712,7 @@ Each item is with the design PR that closes it
 Outside the parent:
 
 - the operator's machine saw the secrets it sealed, which are only those
-  given from outside (the model key and the two IAM users' keys); every
+  given from outside (the model keys and the two IAM users' keys); every
   secret of the home's own is made in the home ("Secrets");
 - OpenRouter sees the agents' prompts (the model route);
 - an email in an invite is the invite's word, not verified;

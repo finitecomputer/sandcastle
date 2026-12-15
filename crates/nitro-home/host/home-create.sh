@@ -19,9 +19,11 @@
 # `region`, `parent_role` (the parent's instance role, which the keys
 # name), `fleet_bucket` and `counter_bucket` (each home its prefix in
 # both), `fragment_tree` (a fragment tree after `cargo xtask build`, which
-# renders the release), `models_file`, `model_key_file`, `default_plan`,
-# `operators`, `inviter` (the platform's npub whose asks make accounts),
-# `size` ({vcpus, memory_mib, cpu_overcommit, data_gib, scratch_gib}),
+# renders the release), `models_from` (the deploy config whose private
+# models its homes run), `model_keys` ({<a key's name>: <its file>}),
+# `default_plan`, `operators`, `inviter` (the platform's npub whose asks
+# make accounts), `size` ({vcpus, memory_mib, cpu_overcommit, data_gib,
+# scratch_gib}),
 # `cid_base`, `subnet` (`a.b`: home n is on a.b.n.0/24), `env` (more
 # settings for every home, such as HOME_ENGINE=none), `door` ([<fragment
 # tree>, <git ref>]: the identity door's source, home-deploy.sh --door),
@@ -196,7 +198,6 @@ print(json.dumps({"bucket": f"s3://{bucket}", "name": f"homes/{name}/bucket", "r
 PY
     mv "$H/secrets/bucket-counter.json.new" "$H/secrets/bucket-counter.json"
 fi
-install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
 say "its buckets' credentials made"
 
 # 4. its confs and release (home-confs.sh, which home-upgrade.sh runs

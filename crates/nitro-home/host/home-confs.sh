@@ -17,7 +17,8 @@
 #    egress socket (HOME_EGRESS_TO, and the relay into the home's vsock
 #    5003 that the front door counts its computers by);
 #  - pins, the PCR0s of the computer images the home starts (computers.json's);
-#  - parent, the parent's ssh host; secrets/model-key, the parent's model key;
+#  - parent, the parent's ssh host; secrets/model-keys/<name>, each model key
+#    the deploy config's models call with (homes.json's `model_keys`);
 #
 # and renders the release (`cargo xtask home render`) again when the
 # render's conf, or the fragment tree it renders from, changed: a render
@@ -45,10 +46,13 @@ host=$name.$(get suffix)
 mkdir -p "$HOME/.cache/nitro-real/locks"
 exec 9> "$HOME/.cache/nitro-real/locks/$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ssh"][1])' "$P").lock"
 flock 9 || { say "the parent's lock"; exit 1; }
-python3 -I - "$P" "$host" "$H/alloc.json" "$engine" "$K" > "$H/home.json.new" <<'PY'
+# the deploy config the models come from, by its whole path: the render
+# runs in the fragment tree, and the inputs are hashed here
+models_from=$(realpath -e "$(get models_from)")
+python3 -I - "$P" "$host" "$H/alloc.json" "$engine" "$K" "$models_from" > "$H/home.json.new" <<'PY'
 import json, sys
-p, host, a, engine, k = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5]
-c = {"platform_host": host, "fragment_suffix": host, "models_file": p["models_file"], "default_plan": p["default_plan"],
+p, host, a, engine, k, models_from = json.load(open(sys.argv[1])), sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4], sys.argv[5], sys.argv[6]
+c = {"platform_host": host, "fragment_suffix": host, "models_from": models_from, "default_plan": p["default_plan"],
      "operators": p["operators"], "inviter": p["inviter"], "proxy_from": a["host_addr"], "certificate": "wildcard"}
 if p.get("embedded_by"):
     c["embedded_by"] = p["embedded_by"]
@@ -103,15 +107,24 @@ python3 -I -c 'import json,sys; print(*json.load(open(sys.argv[1]))["ssh"])' "$P
 mv "$H/parent.new" "$H/parent"
 echo "$pdir" > "$H/parent-dir.new"
 mv "$H/parent-dir.new" "$H/parent-dir"
-# the model key, from the parent's files each time, so a new key is one
-# upgrade (it goes into the sealed bundle, never printed)
-install -m 0600 "$(get model_key_file)" "$H/secrets/model-key"
+# the model keys, from the parent's files each time, so a new key is one
+# upgrade (each goes into the sealed bundle, never printed): homes.json's
+# `model_keys` names a file for each key the deploy config's models call
+# with, by that key's name; the render refuses a key it lacks
+rm -rf "$H/secrets/model-key" "$H/secrets/model-keys"
+mkdir -m 0700 "$H/secrets/model-keys"
+python3 -I -c 'import json,sys; [print(n, f, sep="\t") for n, f in json.load(open(sys.argv[1]))["model_keys"].items()]' "$P" |
+    while IFS=$'\t' read -r key file; do
+        case $key in ''|.*|*/*) say "homes.json model_keys: $key is no key's name"; exit 2 ;; esac
+        install -m 0600 "$file" "$H/secrets/model-keys/$key"
+    done
 tree=$(get fragment_tree)
-# what the release is made of: the render's conf, the models and their key
-# (by their hashes), the tree, committed and not, and its build (`cargo
+# what the release is made of: the render's conf, the deploy config its
+# models come from and their keys (by their hashes), the tree, committed and not, and its build (`cargo
 # xtask build`'s cell/build, by its files' names, sizes and times)
 [ -d "$tree/cell/build" ] || { say "$tree: no build (cargo xtask build there first)"; exit 2; }
-inputs=$( { cat "$H/home.json"; sha256sum < "$(get models_file)"; sha256sum < "$H/secrets/model-key"; git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain;
+models_hash=$(sha256sum < "$models_from")
+inputs=$( { cat "$H/home.json"; echo "$models_hash"; ( cd "$H/secrets/model-keys" && for k in *; do [ -f "$k" ] && echo "$k $(sha256sum < "$k")"; done ); git -C "$tree" rev-parse HEAD; git -C "$tree" status --porcelain;
     find "$tree/cell/build" -type f -printf '%P %s %T@\n' | sort; } | sha256sum | cut -d' ' -f1)
 if [ "$inputs" != "$(cat "$H/out/inputs.sha256" 2>/dev/null)" ] || [ ! -s "$H/out/release/release-id" ]; then
     ( cd "$tree" && cargo xtask home render --conf "$H/home.json" --secrets "$H/secrets" --out "$H/out" ) > "$H/render.log" 2>&1 || { tail -n 20 "$H/render.log" >&2; say "the render"; exit 1; }
