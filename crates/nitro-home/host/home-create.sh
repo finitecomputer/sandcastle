@@ -20,10 +20,10 @@
 # name), `fleet_bucket` and `counter_bucket` (each home its prefix in
 # both), `fragment_tree` (a fragment tree after `cargo xtask build`, which
 # renders the release), `models_from` (the deploy config whose private
-# models its homes run; `models_instead`, optional, gives a slot another's
-# model), `model_keys` ({<a key's name>: <its file>}), `default_plan`,
-# `operators`, `inviter` (the platform's npub whose asks make accounts),
-# `size` ({vcpus, memory_mib, cpu_overcommit, data_gib, scratch_gib}),
+# models its homes run), `model_keys` ({<a key's name>: <its file>}),
+# `default_plan`, `operators`, `inviter` (the platform's npub whose asks
+# make accounts), `size` ({vcpus, memory_mib, cpu_overcommit, data_gib,
+# scratch_gib}),
 # `cid_base`, `subnet` (`a.b`: home n is on a.b.n.0/24), `env` (more
 # settings for every home, such as HOME_ENGINE=none), `door` ([<fragment
 # tree>, <git ref>]: the identity door's source, home-deploy.sh --door),

@@ -56,8 +56,6 @@ c = {"platform_host": host, "fragment_suffix": host, "models_from": models_from,
      "operators": p["operators"], "inviter": p["inviter"], "proxy_from": a["host_addr"], "certificate": "wildcard"}
 if p.get("embedded_by"):
     c["embedded_by"] = p["embedded_by"]
-if p.get("models_instead"):
-    c["models_instead"] = p["models_instead"]
 if engine == "bridge":
     computers = json.load(open(k))
     c["computers"] = {"image": computers["image"], "images": computers["images"]}
