@@ -216,8 +216,8 @@ WantedBy=multi-user.target
 # /etc/systemd/system/sandcastle-engine.service
 [Unit]
 Description=sandcastle engine (computers as Nitro Sandboxes)
-Wants=sandcastle-vms.service network-online.target
-After=sandcastle-vms.service network-online.target
+Wants=sandcastle-vms.service nitro-slots.service network-online.target
+After=sandcastle-vms.service nitro-slots.service network-online.target
 
 [Service]
 ExecStart=/opt/sandcastle/bin/sandcastle-engine serve --config /etc/sandcastle/engine.json
@@ -229,6 +229,10 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 ```
+
+`nitro-slots.service` (made by `nitro/parent-ready.sh`) raises the
+sandboxes' slot budget at every boot: the driver starts at 4, which is the
+home, one measuring boot and two computers.
 
 Moving a node onto the two units takes one stop of the old engine with no
 computer running (its VMs live in the old unit's cgroup until then).
@@ -252,7 +256,10 @@ unchanged:
   (`CELLD_CONTAINER_ENGINE=krun:/run/sandcastle/engine.sock`). Each
   connection becomes a vsock stream to the host: port 5000 the engine's
   API, 5001 `ports.sock`. It listens on its own vsock port 5002 for the
-  intercepts and dials celld's intercept socket (`--intercepts`).
+  intercepts and dials celld's intercept socket (`--intercepts`). A home
+  of sessions refuses `--intercepts`: its computers' intercepts reach
+  celld inside the home, over each one's egress session ("Egress inside
+  the boundary").
 - **parent**, beside the home's Firecracker: it listens on the home's
   `<uds>_5000` and `<uds>_5001` (where Firecracker hands the home's dials)
   and dials the engine, and listens at celld's intercept path on the
@@ -404,6 +411,26 @@ the parent's egress proxy:
   forwards them): intercepted hosts to celld's socket in the home, the
   internet from the home, refusals. The CA's key is made once in the
   home's state directory and never leaves it.
+
+## Several homes on one parent
+
+A parent may run several homes, each with its own parent half
+(`sandcastle-bridge parent --egress <its socket>`), but a node's
+`nitro.session_egress` names one socket. So each home names its own: the
+home half's `--egress-to unix:<its parent half's --egress socket>` puts it
+in every start it forwards (`egressTo`), and the engine relays that
+computer's egress sessions there if its config allows it
+(`nitro.session_egress_allow`: `unix:/<dir>/`, a socket below it), or
+refuses the start before anything is reserved. A start that names none
+keeps `session_egress`, as a parent with one home always has. The engine
+keeps it in the computer's record, so a computer it adopts after a restart
+keeps it too. Each egress session is still the guest's Noise session to its
+home, under its claim's secret: one sent to the wrong home reaches a home
+that never claimed the computer, and nothing works; nothing leaks.
+
+A home's computers run on its own parent's engine. Placing computers on
+other machines is the placer's (`crates/placer`), the one way to place a
+computer; a Nitro home does not use it yet.
 
 ## What the parent can still see and do
 

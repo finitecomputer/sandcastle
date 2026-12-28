@@ -61,7 +61,11 @@ const NO_SOCKET: &[u8] = br#"{"ok":false,"kind":"internal","error":"the engine's
 pub struct Home {
     /// Where `engine.sock` and `ports.sock` are made.
     pub dir: PathBuf,
-    /// celld's intercept socket in the home; none serves no intercepts.
+    /// celld's intercept socket in the home, reached from the parent over
+    /// vsock 5002; none serves no intercepts. Never with `sessions`: a home
+    /// of sessions takes its computers' intercepts inside it, over each
+    /// computer's egress session (`super::home`), so the port would only let
+    /// the parent call celld's handler as any computer it named.
     pub intercepts: Option<PathBuf>,
     /// The CID the home dials: the host's, but for a test.
     pub cid: u32,
@@ -78,6 +82,11 @@ pub struct Home {
     /// Where a home on the parent itself takes its computers' egress
     /// sessions (the engine's `nitro.session_egress`), in place of vsock 5003.
     pub egress_at: Option<PathBuf>,
+    /// Where the parent's engine is to send this home's computers' egress
+    /// sessions (each start's `egressTo`): several homes on one parent each
+    /// name their own parent half's socket. None, the engine's own.
+    /// Sessions only.
+    pub egress_to: Option<crate::ends::EgressEnd>,
 }
 
 /// The parent's half.
@@ -101,6 +110,20 @@ pub struct Parent {
 
 /// Serves the home's half until the process ends.
 pub fn home(h: Home) -> io::Result<()> {
+    // Before anything is bound: a home of sessions opens no intercepts port.
+    // celld's handler trusts its caller to say which computer is calling,
+    // then signs as that computer's agent; inside the home only the egress
+    // session of the computer itself reaches it (FIN-1254, gap 3).
+    if h.sessions.is_some() && h.intercepts.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a home of sessions takes its computers' intercepts over each one's egress session: no --intercepts, whose vsock port would let the parent call as any computer",
+        ));
+    }
+    // Before anything is bound: only a home of sessions names its egress.
+    if h.egress_to.is_some() && h.sessions.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--egress-to names where computers' egress sessions go: a home of sessions (--sessions)"));
+    }
     std::fs::create_dir_all(&h.dir)?;
     let engine = bind_unix(&h.dir.join("engine.sock"), h.owner, 0o660)?;
     let ports_l = bind_unix(&h.dir.join("ports.sock"), h.owner, 0o660)?;
@@ -133,7 +156,8 @@ pub fn home(h: Home) -> io::Result<()> {
     };
     if let Some((state, pins)) = &h.sessions {
         let up = up_engine.clone();
-        let sessions = Arc::new(super::home::Sessions::open(state, pins, up)?);
+        let egress_to = h.egress_to.as_ref().map(|e| format!("unix:{}", e.path().display()));
+        let sessions = Arc::new(super::home::Sessions::open(state, pins, up, egress_to)?);
         let ended_tx = Ended("engine", tx.clone());
         let for_engine = sessions.clone();
         std::thread::Builder::new().name("bridge-engine".into()).spawn(move || {
@@ -555,6 +579,59 @@ mod tests {
             engine.join().unwrap();
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    // Goal: a home of sessions refuses an intercepts socket before it binds
+    // or listens on anything, so the parent never gets vsock 5002 into
+    // celld's handler; without sessions, the socket is still a home's to
+    // name (checked by its not being refused for that).
+    #[test]
+    fn a_home_of_sessions_opens_no_intercepts_port() {
+        let dir = scratch("sessions-intercepts");
+        let at = dir.join("run");
+        let h = Home {
+            dir: at.clone(),
+            intercepts: Some(dir.join("intercepts.sock")),
+            cid: 0,
+            owner: None,
+            sessions: Some((dir.join("state"), dir.join("no-pins"))),
+            up: None,
+            egress_at: None,
+            egress_to: None,
+        };
+        let refused = home(h.clone()).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+        assert!(refused.to_string().contains("--intercepts"), "{refused}");
+        assert!(!at.exists(), "nothing was made or bound before the refusal");
+        // the same home without the socket gets past that check (and stops
+        // later, at its missing pins), as a home of sessions starts
+        let later = home(Home { intercepts: None, ..h }).unwrap_err();
+        assert_ne!(later.to_string(), refused.to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Goal: a home that names its computers' egress socket without
+    // sessions is refused before it binds anything: only a node of
+    // sessions takes a start's egressTo.
+    #[test]
+    fn egress_to_takes_a_home_of_sessions() {
+        let dir = scratch("egress-to-no-sessions");
+        let at = dir.join("run");
+        let h = Home {
+            dir: at.clone(),
+            intercepts: None,
+            cid: 0,
+            owner: None,
+            sessions: None,
+            up: None,
+            egress_at: None,
+            egress_to: Some("unix:/run/nitro-home/t1/egress.sock".parse().unwrap()),
+        };
+        let refused = home(h).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+        assert!(refused.to_string().contains("--egress-to"), "{refused}");
+        assert!(!at.exists(), "nothing was made or bound before the refusal");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Goal: a request line and a reply frame past their ceilings are
