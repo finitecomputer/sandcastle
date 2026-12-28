@@ -610,6 +610,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Goal: a home that names its computers' egress socket without
+    // sessions is refused before it binds anything: only a node of
+    // sessions takes a start's egressTo.
+    #[test]
+    fn egress_to_takes_a_home_of_sessions() {
+        let dir = scratch("egress-to-no-sessions");
+        let at = dir.join("run");
+        let h = Home {
+            dir: at.clone(),
+            intercepts: None,
+            cid: 0,
+            owner: None,
+            sessions: None,
+            up: None,
+            egress_at: None,
+            egress_to: Some("unix:/run/nitro-home/t1/egress.sock".parse().unwrap()),
+        };
+        let refused = home(h).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+        assert!(refused.to_string().contains("--egress-to"), "{refused}");
+        assert!(!at.exists(), "nothing was made or bound before the refusal");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // Goal: a request line and a reply frame past their ceilings are
     // refused, not read on; a path that holds anything but a socket is
     // never removed.
