@@ -442,34 +442,14 @@ impl Engine {
         &self.config
     }
 
-    /// Where a start's computer's egress sessions go: the socket it names
-    /// (`egressTo`), if the node allows it, else the node's own
-    /// `session_egress`. A start that names one on a node without sessions,
-    /// or one the node does not allow, is refused.
-    fn egress_target(&self, req: &StartRequest) -> Result<Option<PathBuf>, ApiError> {
-        let session_node = self.config.nitro.as_ref().filter(|n| n.session_required);
-        match (&req.egress_to, session_node) {
-            (Some(_), None) => Err(ApiError::Invalid("egressTo: this node's computers take no attested session".into())),
-            (Some(to), Some(_)) => {
-                let end: crate::ends::EgressEnd = to.parse().map_err(|e| ApiError::Invalid(format!("egressTo: {e}")))?;
-                if !crate::ends::allowed(&self.egress_allow, &end) {
-                    return Err(ApiError::Invalid(format!("egressTo: {to} is not one this node allows (nitro.session_egress_allow)")));
-                }
-                Ok(Some(end.path().to_path_buf()))
-            }
-            (None, Some(n)) => Ok(n.session_egress.clone()),
-            (None, None) => Ok(None),
-        }
-    }
-
     /// A node of sessions' second socket per VM: where its runner hands each
-    /// of the guest's egress sessions, relayed unread to the computer's home
-    /// (`egress_target`). None on any other node.
-    fn session_egress(&self, run_dir: &Path, req: &StartRequest) -> Result<Option<(tokio::net::UnixListener, Option<PathBuf>)>, ApiError> {
+    /// of the guest's egress sessions, relayed unread to `target`, the
+    /// computer's home (`egress_target` at a start, `adopted_egress` at an
+    /// adoption). None on any other node.
+    fn session_egress(&self, run_dir: &Path, target: Option<PathBuf>) -> Result<Option<(tokio::net::UnixListener, Option<PathBuf>)>, ApiError> {
         if !self.config.nitro.as_ref().is_some_and(|n| n.session_required) {
             return Ok(None);
         }
-        let target = self.egress_target(req)?;
         let sock = run_dir.join(sandcastle_vm::paths::SESSION_EGRESS_SOCK);
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).map_err(internal("binding the session egress socket"))?;
@@ -1147,7 +1127,7 @@ impl Engine {
                 return Err(refused);
             }
         }
-        self.egress_target(&req)?;
+        egress_target(self.config.nitro.as_ref(), &self.egress_allow, &req)?;
         let (image, snapshot) = match (&req.image, &req.container_snapshot) {
             (Some(reference), None) => (self.image(reference).await?, None),
             (None, Some(s)) => {
@@ -1276,7 +1256,8 @@ impl Engine {
         let sock = run_dir.join(EGRESS_SOCK);
         let listener = tokio::net::UnixListener::bind(&sock).map_err(internal("binding the egress socket"))?;
         mode(&sock, 0o777).map_err(internal("the egress socket's mode"))?;
-        let session_egress = self.session_egress(&run_dir, &req)?;
+        // Asked again, as at the start's check: the same config, the same answer.
+        let session_egress = self.session_egress(&run_dir, egress_target(self.config.nitro.as_ref(), &self.egress_allow, &req)?)?;
         let egress_task = tokio::spawn(serve_egress(egress.clone(), listener, session_egress));
 
         // The process: the start's entrypoint or the image's, the image's
@@ -1515,7 +1496,7 @@ impl Engine {
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).map_err(internal("rebinding the egress socket"))?;
         mode(&sock, 0o777).map_err(internal("the egress socket's mode"))?;
-        let session_egress = self.session_egress(&run_dir, req)?;
+        let session_egress = self.session_egress(&run_dir, adopted_egress(self.config.nitro.as_ref(), req))?;
         let egress_task = tokio::spawn(serve_egress(egress.clone(), listener, session_egress));
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         for e in image.config.env.clone().unwrap_or_default() {
@@ -1878,6 +1859,81 @@ fn sealed_refusal(req: &StartRequest) -> Option<ApiError> {
         return Some(ApiError::Invalid("a Nitro Sandbox takes no data disk: it would outlive its guest's key, in plain text on the parent".into()));
     }
     None
+}
+
+/// Where a start's computer's egress sessions go: the socket it names
+/// (`egressTo`), if the node allows it, else the node's own
+/// `session_egress`. A start that names one on a node without sessions, or
+/// one the node does not allow, is refused, before anything is reserved.
+fn egress_target(nitro: Option<&crate::config::NitroConfig>, allow: &[crate::ends::Allowed], req: &StartRequest) -> Result<Option<PathBuf>, ApiError> {
+    let session_node = nitro.filter(|n| n.session_required);
+    match (&req.egress_to, session_node) {
+        (Some(_), None) => Err(ApiError::Invalid("egressTo: this node's computers take no attested session".into())),
+        (Some(to), Some(_)) => {
+            let end: crate::ends::EgressEnd = to.parse().map_err(|e| ApiError::Invalid(format!("egressTo: {e}")))?;
+            if !crate::ends::allowed(allow, &end) {
+                return Err(ApiError::Invalid(format!("egressTo: {to} is not one this node allows (nitro.session_egress_allow)")));
+            }
+            Ok(Some(end.path().to_path_buf()))
+        }
+        (None, Some(n)) => Ok(n.session_egress.clone()),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Where an adopted computer's egress sessions go: the socket its start
+/// named, as the engine took it then, or the node's own `session_egress`.
+/// The allow list is not asked again: a list changed since never kills a
+/// running computer at the engine's restart (a start is asked, before
+/// anything is reserved). A record whose socket no longer reads as one
+/// sends its sessions nowhere: they fail, and reach no other home.
+fn adopted_egress(nitro: Option<&crate::config::NitroConfig>, req: &StartRequest) -> Option<PathBuf> {
+    match &req.egress_to {
+        Some(to) => to.parse::<crate::ends::EgressEnd>().ok().map(|e| e.path().to_path_buf()),
+        None => nitro.and_then(|n| n.session_egress.clone()),
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+
+    /// Goal: a start's egress socket is asked of the allow list; an adopted
+    /// computer's is the one its start named, whatever the list says now,
+    /// so a narrowed list never refuses (and so kills) a running computer at
+    /// the engine's restart.
+    #[test]
+    fn an_adopted_computer_keeps_the_socket_its_start_named() {
+        let nitro = |allow: &[&str]| crate::config::NitroConfig {
+            firecracker: "firecracker".into(),
+            kernel: "k".into(),
+            mke2fs: "m".into(),
+            nft: "nitro-nft".into(),
+            confidential: true,
+            cpu_overcommit: false,
+            session_required: true,
+            session_egress: Some("/run/sandcastle/egress.sock".into()),
+            session_egress_allow: allow.iter().map(|a| a.to_string()).collect(),
+        };
+        let allowed = |n: &crate::config::NitroConfig| n.session_egress_allow.iter().map(|a| a.parse().unwrap()).collect::<Vec<crate::ends::Allowed>>();
+        let named = serde_json::from_value::<StartRequest>(serde_json::json!({ "image": "img", "enableInternet": false, "egressTo": "unix:/run/nitro-home/t1/egress.sock" })).unwrap();
+        let plain = serde_json::from_value::<StartRequest>(serde_json::json!({ "image": "img", "enableInternet": false })).unwrap();
+        let sock = Some(PathBuf::from("/run/nitro-home/t1/egress.sock"));
+
+        let open = nitro(&["unix:/run/nitro-home/"]);
+        assert_eq!(egress_target(Some(&open), &allowed(&open), &named).unwrap(), sock);
+        assert_eq!(egress_target(Some(&open), &allowed(&open), &plain).unwrap(), Some("/run/sandcastle/egress.sock".into()));
+
+        // The list narrowed, and the engine restarted: a start is refused,
+        // the running computer is adopted with its own socket still.
+        let narrowed = nitro(&[]);
+        assert!(matches!(egress_target(Some(&narrowed), &allowed(&narrowed), &named), Err(ApiError::Invalid(m)) if m.contains("not one this node allows")));
+        assert_eq!(adopted_egress(Some(&narrowed), &named), sock);
+        assert_eq!(adopted_egress(Some(&narrowed), &plain), Some("/run/sandcastle/egress.sock".into()));
+        // A record whose socket no longer reads: nowhere, never the node's own.
+        let unreadable = StartRequest { egress_to: Some(format!("unix:/{}", "a".repeat(200))), ..named };
+        assert_eq!(adopted_egress(Some(&narrowed), &unreadable), None);
+    }
 }
 
 /// The digest `reference` is pinned by (`<name>@sha256:<64 hex>`), if it is.

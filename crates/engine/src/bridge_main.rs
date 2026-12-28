@@ -59,6 +59,8 @@ fn main() -> ExitCode {
             egress_to: match flag("--egress-to").map(|e| e.parse()) {
                 Some(Ok(e)) => Some(e),
                 Some(Err(_)) => return usage(),
+                // Named with no value: never the engine's own socket unasked.
+                None if args.iter().any(|a| a == "--egress-to") => return usage(),
                 None => None,
             },
         }),

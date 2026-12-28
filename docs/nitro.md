@@ -256,7 +256,10 @@ unchanged:
   (`CELLD_CONTAINER_ENGINE=krun:/run/sandcastle/engine.sock`). Each
   connection becomes a vsock stream to the host: port 5000 the engine's
   API, 5001 `ports.sock`. It listens on its own vsock port 5002 for the
-  intercepts and dials celld's intercept socket (`--intercepts`).
+  intercepts and dials celld's intercept socket (`--intercepts`). A home
+  of sessions refuses `--intercepts`: its computers' intercepts reach
+  celld inside the home, over each one's egress session ("Egress inside
+  the boundary").
 - **parent**, beside the home's Firecracker: it listens on the home's
   `<uds>_5000` and `<uds>_5001` (where Firecracker hands the home's dials)
   and dials the engine, and listens at celld's intercept path on the

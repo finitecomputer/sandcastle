@@ -457,7 +457,7 @@ async fn route(sessions: Arc<Sessions>, req: Request<Incoming>) -> Result<Respon
                 Err(why) => {
                     eprintln!("sandcastle-bridge: {name}: refused, destroyed: {why}");
                     let _ = destroy(&sessions, &name).await;
-                    fail(ApiError::Internal(format!("the computer did not attest: {why}")))
+                    fail(ApiError::Internal(format!("the computer was refused: {why}")))
                 }
             }
         }
@@ -608,12 +608,19 @@ async fn call(sessions: &Sessions, method: Method, path: &str, body: Option<serd
 async fn claim_when_running(sessions: Arc<Sessions>, name: String) -> Result<(), String> {
     let t0 = std::time::Instant::now();
     // Bounded by RUNNING_WAIT.
-    loop {
+    let running = loop {
         match inspect(&sessions, &name).await {
-            Ok(v) if v["state"] == "running" => break,
+            Ok(v) if v["state"] == "running" => break v,
             Ok(v) if v["running"] == false => return Err("it ended as it started".into()),
             _ if t0.elapsed() > RUNNING_WAIT => return Err(format!("not running within {} s", RUNNING_WAIT.as_secs())),
             _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    // An engine from before egressTo takes the start and sends its egress
+    // to its own socket, another home's: refused here, before the claim.
+    if let Some(to) = &sessions.egress_to {
+        if running["egressTo"].as_str() != Some(to.as_str()) {
+            return Err(format!("the engine did not take its egressTo ({to}; it says {}): an engine from before it would send its egress to another home", running["egressTo"]));
         }
     }
     tokio::task::spawn_blocking(move || sessions.claim(&name)).await.map_err(|e| e.to_string())?
@@ -953,6 +960,55 @@ mod tests {
                 }
                 None => assert_eq!(starts[0], sent.to_vec(), "untouched"),
             }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    // Goal: a home that names its egress socket refuses, and destroys, a
+    // computer whose engine does not say it took that socket (an engine from
+    // before egressTo, which sends the egress to its own socket: another
+    // home's), before any claim; with the engine saying so, it goes on to
+    // the claim.
+    #[test]
+    fn an_engine_that_ignores_egress_to_is_refused() {
+        let to = "unix:/run/nitro-home/t1/egress.sock";
+        for (says, label) in [(None, "old engine"), (Some(to), "this engine")] {
+            let dir = std::env::temp_dir().join(format!("home-egress-old-{}-{}", label.replace(' ', "-"), std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pins = dir.join("pins");
+            std::fs::write(&pins, format!("{}\n", pin(0xaa))).unwrap();
+            let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = calls.clone();
+            let info = match says {
+                Some(to) => format!(r#"{{"state":"running","running":true,"egressTo":"{to}"}}"#),
+                None => r#"{"state":"running","running":true}"#.to_string(),
+            };
+            let up = fake_up(move |line, _| {
+                seen.lock().unwrap().push(line.split(' ').take(2).collect::<Vec<_>>().join(" "));
+                match line {
+                    l if l.starts_with("POST /v1/containers/c1/start ") => (200, "{}".to_string()),
+                    l if l.starts_with("GET /v1/containers/c1 ") => (200, info.clone()),
+                    l if l.starts_with("POST /v1/containers/c1/destroy ") => (200, "{}".to_string()),
+                    _ => (404, r#"{"error":"no such thing","kind":"not_found"}"#.to_string()),
+                }
+            });
+            let s = Arc::new(Sessions::open(&dir.join("state"), &pins, up, Some(to.to_string())).unwrap());
+            let sock = dir.join("engine.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::thread::spawn(move || serve_engine(listener, s));
+            let sent = br#"{"image":"img","enableInternet":false}"#;
+            let mut c = UnixStream::connect(&sock).unwrap();
+            write!(c, "POST /v1/containers/c1/start HTTP/1.1\r\nhost: engine\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", sent.len()).unwrap();
+            c.write_all(sent).unwrap();
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 500"), "{label}: {answer}");
+            match says {
+                None => assert!(answer.contains("did not take its egressTo"), "{label}: {answer}"),
+                Some(_) => assert!(!answer.contains("egressTo"), "{label}: past the check, to the claim: {answer}"),
+            }
+            assert!(calls.lock().unwrap().iter().any(|c| c == "POST /v1/containers/c1/destroy"), "{label}: destroyed: {:?}", calls.lock().unwrap());
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

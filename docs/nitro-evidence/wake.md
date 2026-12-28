@@ -43,14 +43,15 @@ about 365 ms (Nitro clears a sandbox's memory before it starts):
 
 The parent's second and the computer's reads, streams and connections
 above are all of the computer's side; the rest of lane B's 2.9 s before
-the turn is Hermes' own boot, which none of them slows. fragment's Docker test of
+the turn is Hermes' own boot. fragment's Docker test of
 a wake (`a_cold_wake_by_its_steps`, images/bridge/tests/docker.rs) times
 it step by step: on this box's Docker, a wake's boot to its turn handed
 over takes 1.1 s (boot 0.3 s, configured 0.6, the gateway told 0.6, the
 gateway up 1.3, the turn handed 1.4), and lane B's Nitro wake took about
-1.9 s for the same span, on the cell's 2 vCPUs. What the computer's side
-adds, measured above, is too small to explain the difference; the CPUs
-are the likely cause (not measured). The first turn after a wake (about
+1.9 s for the same span, on the cell's 2 vCPUs. These readings don't
+settle the 0.8 s between them: the gateway's imports alone are 852 ms
+slower cold than warm, so cold reads could explain it as well as the
+CPUs could (neither was measured apart). The first turn after a wake (about
 1 s slower than a warm one) is Hermes' and the model's.
 
 ## A smaller cut found on the way: `hermes` commands compile their imports

@@ -7,6 +7,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+/// A unix socket's path, at most: `sun_path` holds 108 bytes, its NUL
+/// among them. A longer one would bind or connect to nothing.
+pub const SOCKET_PATH_BYTES_MAX: usize = 107;
+
 /// The socket a start names for its computer's egress sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressEnd(PathBuf);
@@ -15,7 +19,8 @@ impl std::str::FromStr for EgressEnd {
     type Err = String;
     fn from_str(s: &str) -> Result<EgressEnd, String> {
         match s.strip_prefix("unix:") {
-            Some(p) if normal(Path::new(p)) => Ok(EgressEnd(p.into())),
+            Some(p) if p.len() > SOCKET_PATH_BYTES_MAX => Err(format!("{s}: a socket's path is at most {SOCKET_PATH_BYTES_MAX} bytes")),
+            Some(p) if normal(Path::new(p)) && !p.ends_with('/') && !p.contains('\0') => Ok(EgressEnd(p.into())),
             _ => Err(format!("{s}: unix:/<path>, a socket on this parent")),
         }
     }
@@ -65,13 +70,17 @@ mod tests {
         let allow: Vec<Allowed> = ["unix:/run/nitro-home/"].iter().map(|a| a.parse().unwrap()).collect();
         let end = |s: &str| s.parse::<EgressEnd>().unwrap();
         assert!(allowed(&allow, &end("unix:/run/nitro-home/t1/egress.sock")));
-        for no in ["unix:/run/other/egress.sock", "unix:/run/nitro-home-x/e.sock", "unix:/run/nitro-home/", "unix:/run/nitro-home"] {
+        for no in ["unix:/run/other/egress.sock", "unix:/run/nitro-home-x/e.sock", "unix:/run/nitro-home"] {
             assert!(!allowed(&allow, &end(no)), "{no}");
         }
         assert!(!allowed(&[], &end("unix:/run/nitro-home/t1/egress.sock")), "an empty list takes none");
-        for bad in ["unix:/run/nitro-home/../lane-a/x.sock", "unix:run/x.sock", "/run/x.sock", "tcp:10.0.1.5:5104", "unix:", ""] {
+        for bad in ["unix:/run/nitro-home/../lane-a/x.sock", "unix:run/x.sock", "/run/x.sock", "tcp:10.0.1.5:5104", "unix:", "", "unix:/run/nitro-home/", "unix:/run/nitro-home/t1/", "unix:/run/nitro-home/t1\0x.sock"] {
             assert!(bad.parse::<EgressEnd>().is_err(), "{bad}");
         }
+        // A path as long as a socket's may be, and a byte past it.
+        let at = |n: usize| format!("unix:/run/nitro-home/{}", "a".repeat(n - "/run/nitro-home/".len()));
+        assert!(allowed(&allow, &end(&at(SOCKET_PATH_BYTES_MAX))));
+        assert!(at(SOCKET_PATH_BYTES_MAX + 1).parse::<EgressEnd>().unwrap_err().contains("at most 107 bytes"));
         for bad in ["unix:/run/nitro-home", "unix:run/", "unix:/run/../x/", "tcp:10.0.0.0/16", "/run/"] {
             assert!(bad.parse::<Allowed>().is_err(), "{bad}");
         }
