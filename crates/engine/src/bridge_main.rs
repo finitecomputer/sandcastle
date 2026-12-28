@@ -10,7 +10,9 @@
 //!   attested sessions, exec and ports go over each computer's session,
 //!   claimed at its start against the PCR0s in `--pins`. `--up <engine.sock>`
 //!   is a home on the parent itself: the engine's socket on this host in
-//!   place of the host's over vsock.
+//!   place of the host's over vsock. `--egress-to unix:/<path>` (with
+//!   `--sessions`) is where this home's computers' egress sessions go when
+//!   several homes share the parent: each start names it to the engine.
 //! - `parent --vsock <uds> --engine <engine.sock> [--ports <ports.sock>]
 //!   [--intercepts <path>] [--egress <path>] [--owner <uid>:<gid>]`: on the
 //!   parent. `--egress` is where the engine hands its computers' egress
@@ -24,7 +26,7 @@ use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: sandcastle-bridge home [--dir <dir>] [--intercepts <path>] [--owner <uid>:<gid>] [--sessions <dir> --pins <file>] [--up <engine.sock>]\n       \
+        "usage: sandcastle-bridge home [--dir <dir>] [--intercepts <path>] [--owner <uid>:<gid>] [--sessions <dir> --pins <file>] [--up <engine.sock>] [--egress-to unix:/<path>]\n       \
          sandcastle-bridge parent --vsock <uds> --engine <engine.sock> [--ports <ports.sock>] [--intercepts <path>] [--egress <path>] [--owner <uid>:<gid>]"
     );
     ExitCode::from(2)
@@ -53,6 +55,11 @@ fn main() -> ExitCode {
             },
             up: flag("--up").map(PathBuf::from),
             egress_at: flag("--egress").map(PathBuf::from),
+            egress_to: match flag("--egress-to").map(|e| e.parse()) {
+                Some(Ok(e)) => Some(e),
+                Some(Err(_)) => return usage(),
+                None => None,
+            },
         }),
         Some("parent") => {
             let (Some(vsock), Some(engine)) = (flag("--vsock"), flag("--engine")) else { return usage() };

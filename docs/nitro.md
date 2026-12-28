@@ -405,6 +405,26 @@ the parent's egress proxy:
   internet from the home, refusals. The CA's key is made once in the
   home's state directory and never leaves it.
 
+## Several homes on one parent
+
+A parent may run several homes, each with its own parent half
+(`sandcastle-bridge parent --egress <its socket>`), but a node's
+`nitro.session_egress` names one socket. So each home names its own: the
+home half's `--egress-to unix:<its parent half's --egress socket>` puts it
+in every start it forwards (`egressTo`), and the engine relays that
+computer's egress sessions there if its config allows it
+(`nitro.session_egress_allow`: `unix:/<dir>/`, a socket below it), or
+refuses the start before anything is reserved. A start that names none
+keeps `session_egress`, as a parent with one home always has. The engine
+keeps it in the computer's record, so a computer it adopts after a restart
+keeps it too. Each egress session is still the guest's Noise session to its
+home, under its claim's secret: one sent to the wrong home reaches a home
+that never claimed the computer, and nothing works; nothing leaks.
+
+A home's computers run on its own parent's engine. Placing computers on
+other machines is the placer's (`crates/placer`), the one way to place a
+computer; a Nitro home does not use it yet.
+
 ## What the parent can still see and do
 
 A confidential sandbox keeps its memory from the parent. Everything that

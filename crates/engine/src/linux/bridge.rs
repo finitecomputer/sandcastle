@@ -78,6 +78,11 @@ pub struct Home {
     /// Where a home on the parent itself takes its computers' egress
     /// sessions (the engine's `nitro.session_egress`), in place of vsock 5003.
     pub egress_at: Option<PathBuf>,
+    /// Where the parent's engine is to send this home's computers' egress
+    /// sessions (each start's `egressTo`): several homes on one parent each
+    /// name their own parent half's socket. None, the engine's own.
+    /// Sessions only.
+    pub egress_to: Option<crate::ends::EgressEnd>,
 }
 
 /// The parent's half.
@@ -101,6 +106,10 @@ pub struct Parent {
 
 /// Serves the home's half until the process ends.
 pub fn home(h: Home) -> io::Result<()> {
+    // Before anything is bound: only a home of sessions names its egress.
+    if h.egress_to.is_some() && h.sessions.is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "--egress-to names where computers' egress sessions go: a home of sessions (--sessions)"));
+    }
     std::fs::create_dir_all(&h.dir)?;
     let engine = bind_unix(&h.dir.join("engine.sock"), h.owner, 0o660)?;
     let ports_l = bind_unix(&h.dir.join("ports.sock"), h.owner, 0o660)?;
@@ -133,7 +142,8 @@ pub fn home(h: Home) -> io::Result<()> {
     };
     if let Some((state, pins)) = &h.sessions {
         let up = up_engine.clone();
-        let sessions = Arc::new(super::home::Sessions::open(state, pins, up)?);
+        let egress_to = h.egress_to.as_ref().map(|e| format!("unix:{}", e.path().display()));
+        let sessions = Arc::new(super::home::Sessions::open(state, pins, up, egress_to)?);
         let ended_tx = Ended("engine", tx.clone());
         let for_engine = sessions.clone();
         std::thread::Builder::new().name("bridge-engine".into()).spawn(move || {

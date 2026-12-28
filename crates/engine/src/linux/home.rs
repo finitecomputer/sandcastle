@@ -97,6 +97,10 @@ pub struct Sessions {
     state: PathBuf,
     credentials: Mutex<BTreeMap<String, Credential>>,
     up: Up,
+    /// Where the engine is to send this home's computers' egress sessions
+    /// (each start's `egressTo`, `unix:/<path>`): several homes on one
+    /// parent each name their own. None, the engine's own.
+    egress_to: Option<String>,
     ca: Arc<sandcastle_egress::ca::Ca>,
     egress: Mutex<BTreeMap<String, Kept>>,
     node_addrs: Vec<std::net::IpAddr>,
@@ -128,8 +132,9 @@ struct KeptEgress {
 
 impl Sessions {
     /// The pins from `pins` (one PCR0 in hex a line, `#` comments), the
-    /// credentials kept in `state` before.
-    pub fn open(state: &Path, pins: &Path, up: Up) -> io::Result<Sessions> {
+    /// credentials kept in `state` before; `egress_to`, where each start
+    /// asks the engine to send its computer's egress sessions.
+    pub fn open(state: &Path, pins: &Path, up: Up, egress_to: Option<String>) -> io::Result<Sessions> {
         let pins = Pins { at: pins.to_path_buf(), good: read_pins(&std::fs::read_to_string(pins)?)?, said: None };
         std::fs::create_dir_all(state)?;
         let file = state.join(STATE_FILE);
@@ -154,6 +159,7 @@ impl Sessions {
             state: state.to_path_buf(),
             credentials: Mutex::new(credentials),
             up,
+            egress_to,
             ca,
             egress: Mutex::new(BTreeMap::new()),
             node_addrs: super::node_addrs(),
@@ -425,8 +431,9 @@ async fn route(sessions: Arc<Sessions>, req: Request<Incoming>) -> Result<Respon
         (&Method::POST, ["v1", "containers", _, "session"]) => fail(ApiError::Invalid("a computer's session is its home's own".into())),
         (&Method::POST, ["v1", "containers", name, "start"]) => {
             let name = name.to_string();
-            // Its policy, for the egress the home runs for it.
-            let (req, start) = match buffered::<api::StartRequest>(req).await {
+            // Its policy, for the egress the home runs for it; its egress
+            // sessions to this home's own socket, when it names one.
+            let (req, start) = match buffered_start(req, sessions.egress_to.as_deref()).await {
                 Ok(r) => r,
                 Err(e) => return Ok(fail(e)),
             };
@@ -484,14 +491,37 @@ async fn route(sessions: Arc<Sessions>, req: Request<Incoming>) -> Result<Respon
 /// A request's body read whole (up to the engine's ceiling) and parsed, and
 /// the same request again to forward.
 async fn buffered<T: serde::de::DeserializeOwned>(req: Request<Incoming>) -> Result<(Request<Body>, T), ApiError> {
+    let (parts, bytes) = whole(req).await?;
+    let parsed = serde_json::from_slice(&bytes).map_err(|e| ApiError::Invalid(format!("the body: {e}")))?;
+    Ok((Request::from_parts(parts, Full::new(bytes).map_err(|never| match never {}).boxed()), parsed))
+}
+
+/// A start read as `buffered` reads it, and with `egress_to` its body's
+/// `egressTo` set to it, every other field as celld sent it.
+async fn buffered_start(req: Request<Incoming>, egress_to: Option<&str>) -> Result<(Request<Body>, api::StartRequest), ApiError> {
+    let (mut parts, bytes) = whole(req).await?;
+    let bytes = match egress_to {
+        Some(to) => {
+            let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes).map_err(|e| ApiError::Invalid(format!("the body: {e}")))?;
+            body.insert("egressTo".into(), serde_json::Value::String(to.into()));
+            parts.headers.remove(hyper::header::CONTENT_LENGTH);
+            Bytes::from(serde_json::to_vec(&body).expect("a map serializes"))
+        }
+        None => bytes,
+    };
+    let start = serde_json::from_slice(&bytes).map_err(|e| ApiError::Invalid(format!("the body: {e}")))?;
+    Ok((Request::from_parts(parts, Full::new(bytes).map_err(|never| match never {}).boxed()), start))
+}
+
+/// A request's parts and its body read whole, up to the engine's ceiling.
+async fn whole(req: Request<Incoming>) -> Result<(hyper::http::request::Parts, Bytes), ApiError> {
     let (parts, body) = req.into_parts();
     let bytes = http_body_util::Limited::new(body, super::server::BODY_BYTES_MAX)
         .collect()
         .await
         .map_err(|_| ApiError::Invalid(format!("a body of at most {} bytes", super::server::BODY_BYTES_MAX)))?
         .to_bytes();
-    let parsed = serde_json::from_slice(&bytes).map_err(|e| ApiError::Invalid(format!("the body: {e}")))?;
-    Ok((Request::from_parts(parts, Full::new(bytes).map_err(|never| match never {}).boxed()), parsed))
+    Ok((parts, bytes))
 }
 
 /// A start goes on at once when its image's PCR0 on this node is a pin, or
@@ -731,14 +761,14 @@ mod tests {
         let pins = dir.join("pins");
         std::fs::write(&pins, "ab".repeat(48)).unwrap();
         let up: Up = Arc::new(|| Err(io::Error::other("no parent in this test")));
-        let a = Sessions::open(&dir.join("state"), &pins, up.clone()).unwrap();
+        let a = Sessions::open(&dir.join("state"), &pins, up.clone(), None).unwrap();
         let c = Credential { guest_key: [1; 32], secret: [2; 32] };
         a.keep("c1", Some(c.clone())).unwrap();
         a.keep("c2", Some(c.clone())).unwrap();
         a.forget("c2").unwrap();
         let mode = std::fs::metadata(dir.join("state").join(STATE_FILE)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let b = Sessions::open(&dir.join("state"), &pins, up).unwrap();
+        let b = Sessions::open(&dir.join("state"), &pins, up, None).unwrap();
         assert_eq!(b.credentials.lock().unwrap().get("c1"), Some(&c));
         assert!(b.credentials.lock().unwrap().get("c2").is_none());
         assert_eq!(b.dial("c2").unwrap_err().kind(), io::ErrorKind::NotFound, "no credential, no session");
@@ -820,7 +850,7 @@ mod tests {
             }
             _ => (404, r#"{"error":"no such image","kind":"not_found"}"#.to_string()),
         });
-        let s = Arc::new(Sessions::open(&dir.join("state"), &pins, up).unwrap());
+        let s = Arc::new(Sessions::open(&dir.join("state"), &pins, up, None).unwrap());
         let (wait, look) = (Duration::from_secs(5), Duration::from_millis(50));
         let rt = s.rt.clone();
 
@@ -879,5 +909,51 @@ mod tests {
         std::fs::write(&pins, format!("{}\n", pin(0xcc))).unwrap();
         assert_eq!(s.pins(), [[0xcc; 48]].into());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Goal: a home that names its egress socket (`--egress-to`, several
+    // homes on one parent) has each start ask the engine for it, every other
+    // field of celld's start as sent; a home that names none forwards the
+    // start's bytes untouched.
+    #[test]
+    fn a_start_names_its_homes_egress_socket() {
+        for (named, label) in [(Some("unix:/run/nitro-home/t1/egress.sock"), "named"), (None, "none")] {
+            let dir = std::env::temp_dir().join(format!("home-egress-to-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pins = dir.join("pins");
+            std::fs::write(&pins, format!("{}\n", pin(0xaa))).unwrap();
+            let starts = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let seen = starts.clone();
+            let up = fake_up(move |line, body| {
+                if line.starts_with("POST /v1/containers/c1/start ") {
+                    seen.lock().unwrap().push(body.to_vec());
+                    return (500, r#"{"error":"no guest in this test","kind":"internal"}"#.to_string());
+                }
+                (404, r#"{"error":"no such image","kind":"not_found"}"#.to_string())
+            });
+            let s = Arc::new(Sessions::open(&dir.join("state"), &pins, up, named.map(str::to_string)).unwrap());
+            let sock = dir.join("engine.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::thread::spawn(move || serve_engine(listener, s));
+            let sent = br#"{"image":"img","enableInternet":false,"labels":{"a":"b"},"celldOwn":7}"#;
+            let mut c = UnixStream::connect(&sock).unwrap();
+            write!(c, "POST /v1/containers/c1/start HTTP/1.1\r\nhost: engine\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", sent.len()).unwrap();
+            c.write_all(sent).unwrap();
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 500"), "{label}: {answer}");
+            let starts = starts.lock().unwrap();
+            assert_eq!(starts.len(), 1, "{label}");
+            match named {
+                Some(to) => {
+                    let mut want: serde_json::Value = serde_json::from_slice(sent).unwrap();
+                    want["egressTo"] = to.into();
+                    assert_eq!(serde_json::from_slice::<serde_json::Value>(&starts[0]).unwrap(), want);
+                }
+                None => assert_eq!(starts[0], sent.to_vec(), "untouched"),
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
